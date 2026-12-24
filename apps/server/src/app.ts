@@ -669,6 +669,10 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   const resolvedBundledCasePacksDir =
     options.bundledCasePacksDir ??
     (process.env.MS_BUNDLED_CASE_PACKS_DIR?.trim() || undefined)
+  const autoPrepareDefaultCase =
+    options.autoPrepareDefaultCase ??
+    (process.env.MS_AUTO_PREPARE_DEFAULT_CASE === "1" ||
+      process.env.MS_AUTO_PREPARE_DEFAULT_CASE?.toLowerCase() === "true")
   const casePackageManager =
     options.casePackageManager ??
     new CasePackageManager({
@@ -682,7 +686,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       ...(options.casePackageManifestOverrides
         ? { manifestOverrides: options.casePackageManifestOverrides }
         : {}),
-      autoPrepareDefaultCase: options.autoPrepareDefaultCase ?? false,
+      autoPrepareDefaultCase,
     })
 
   const localCliEnabled =
@@ -5150,7 +5154,13 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const principal = authenticate(c, authManager)
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
       const { caseId, version } = parseCasePackageParams(c)
-      const result = await casePackageManager.verify(caseId, version)
+      const allowQuarantine = hasPermission(
+        principal,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      )
+      const result = await casePackageManager.verify(caseId, version, {
+        allowQuarantine,
+      })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
       }

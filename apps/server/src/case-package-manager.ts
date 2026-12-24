@@ -1,18 +1,17 @@
 import { createHash, randomBytes } from "node:crypto"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { crc32, deflateSync, inflateRawSync } from "node:zlib"
 import {
   type CasePackageActionData,
   type CasePackageActionKind,
@@ -32,9 +31,17 @@ import {
   type CaseSeriesKey,
   type CaseSeriesProgress,
   SCHEMA_VERSION,
-  containsLocalFilesystemPath,
+  SafeRelativeRefSchema,
+  containsNestedLocalFilesystemPath,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
+import {
+  CasePackageArchiveError,
+  extractAndValidateSeriesZip,
+  generateDeterministicPreviewPng,
+  isSafeRelativePath,
+  normalizeRelativePath,
+} from "./case-package-archive.js"
 
 export const DEFAULT_CLINICAL_CASE_ID = "default-case-crlm-ct-1005" as const
 export const DEFAULT_CLINICAL_CASE_VERSION = "1.0.0" as const
@@ -43,18 +50,36 @@ export const SYNTHETIC_FALLBACK_CASE_VERSION = "1.0.0" as const
 
 const DEFAULT_TCIA_API_BASE_URL =
   "https://services.cancerimagingarchive.net/nbia-api/services/v1"
-const DICOM_UID_RE = /^[0-9]+(?:\.[0-9]+)*$/
-const FOUR_BYTE_LENGTH_VRS = new Set([
-  "OB",
-  "OD",
-  "OF",
-  "OL",
-  "OW",
-  "SQ",
-  "UC",
-  "UN",
-  "UR",
-  "UT",
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000
+const ALLOWED_PACK_ROOT_ENTRIES = new Set([
+  "ct",
+  "seg",
+  "LICENSE-NOTICE.md",
+  "initial-display-scene.json",
+  "pack-manifest.json",
+])
+const REQUIRED_CONTENT_ORIGIN_CATEGORIES = [
+  "original-imaging",
+  "reference-segmentation",
+  "initial-display-scene",
+  "prediction",
+  "manual-human-edit",
+] as const
+const STORAGE_FS_ERROR_CODES = new Set([
+  "ENOSPC",
+  "EPERM",
+  "EACCES",
+  "EROFS",
+  "ENOENT",
+  "EISDIR",
+  "ENOTDIR",
+  "EMFILE",
+  "ENFILE",
+  "EIO",
+  "EXDEV",
+  "EBUSY",
+  "EEXIST",
+  "ELOOP",
 ])
 
 export interface CasePackageFileEntry {
@@ -106,6 +131,7 @@ export interface CasePackageManagerOptions {
   ) => number
   readonly now?: () => Date
   readonly autoPrepareDefaultCase?: boolean
+  readonly downloadTimeoutMs?: number
 }
 
 interface ResolvedCasePackageDefinition {
@@ -128,6 +154,8 @@ interface ResolvedCasePackageDefinition {
   readonly counts: CasePackageCounts
   readonly referenceMetrics: readonly CasePackageReferenceMetric[]
   readonly initialDisplayScene: CasePackageInitialDisplayScene
+  readonly initialDisplaySceneCanonicalJson: string
+  readonly regularGridDimensionsXYZ: readonly [number, number, number] | null
   readonly licenseNoticeText: string
   readonly licenseNoticeByteLength: number
   readonly licenseNoticeSha256: string
@@ -199,7 +227,12 @@ class CasePackageFailure extends Error {
       statusKind?: "failed" | "corrupt"
     },
   ) {
-    super(sanitizePublicMessage(message, `Case package operation failed (${code}).`))
+    super(
+      sanitizePublicMessage(
+        message,
+        `Case package operation failed (${code}).`,
+      ),
+    )
     this.name = "CasePackageFailure"
     this.code = code
     this.canRetry = options?.canRetry ?? true
@@ -220,17 +253,43 @@ function normalizeLf(text: string): string {
   return text.replace(/\r\n/g, "\n")
 }
 
-function normalizeRelativePath(relPath: string): string {
-  return relPath.replace(/\\/g, "/").replace(/^\/+/, "")
+function toSafeRelativePath(rel: string | undefined): string | undefined {
+  if (!rel) return undefined
+  const norm = normalizeRelativePath(rel)
+  return SafeRelativeRefSchema.safeParse(norm).success ? norm : undefined
 }
 
-function isSafeRelativePath(relPath: string): boolean {
-  if (!relPath || relPath.includes("\0")) return false
-  if (relPath.startsWith("/") || relPath.startsWith("\\")) return false
-  if (/^[A-Za-z]:/.test(relPath)) return false
-  const parts = relPath.split(/[\\/]+/)
-  if (parts.some((p) => p === "..")) return false
-  return true
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`
+  }
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort()
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`
+}
+
+function compareSemver(a: string, b: string): number {
+  const semverRe = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
+  const ma = semverRe.exec(a)
+  const mb = semverRe.exec(b)
+  if (!ma || !mb) {
+    return a.localeCompare(b, undefined, { numeric: true })
+  }
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(ma[i]) - Number(mb[i])
+    if (diff !== 0) return diff
+  }
+  const preA = ma[4]
+  const preB = mb[4]
+  if (!preA && !preB) return 0
+  if (!preA) return 1 // release > prerelease
+  if (!preB) return -1
+  return preA.localeCompare(preB, undefined, { numeric: true })
 }
 
 function computeAggregateInventorySha256(
@@ -250,18 +309,60 @@ function computeAggregateInventorySha256(
   return createHash("sha256").update(canonical, "utf8").digest("hex")
 }
 
-function computeFileDigest(filePath: string): {
-  byteLength: number
-  sha256: string
-} {
-  const buf = readFileSync(filePath)
-  return {
-    byteLength: buf.byteLength,
-    sha256: sha256Buffer(buf),
+function readRegularFileDigestSafe(
+  filePath: string,
+):
+  | { ok: true; byteLength: number; sha256: string; buffer: Buffer }
+  | { ok: false; code: string; message: string } {
+  let st
+  try {
+    st = lstatSync(filePath)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === "ENOENT") {
+      return { ok: false, code: "MISSING_PACK_FILE", message: "Required pack file is missing." }
+    }
+    return {
+      ok: false,
+      code: "STORAGE_IO_ERROR",
+      message: `Unable to inspect pack file (${code ?? "IO"}).`,
+    }
+  }
+
+  if (st.isSymbolicLink()) {
+    return {
+      ok: false,
+      code: "PATH_TRAVERSAL_REJECTED",
+      message: "Symbolic links are prohibited inside case packages.",
+    }
+  }
+  if (!st.isFile()) {
+    return {
+      ok: false,
+      code: "FILE_DIGEST_MISMATCH",
+      message: "Expected regular file inside case package, found non-regular entry.",
+    }
+  }
+
+  try {
+    const buffer = readFileSync(filePath)
+    return {
+      ok: true,
+      byteLength: buffer.byteLength,
+      sha256: sha256Buffer(buffer),
+      buffer,
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    return {
+      ok: false,
+      code: "STORAGE_IO_ERROR",
+      message: `Unable to read pack file (${code ?? "IO"}).`,
+    }
   }
 }
 
-function renameSyncWithRetry(src: string, dest: string): void {
+async function renameWithRetry(src: string, dest: string): Promise<void> {
   const maxAttempts = 5
   let lastErr: unknown
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -274,22 +375,20 @@ function renameSyncWithRetry(src: string, dest: string): void {
       if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
         throw err
       }
-      // Brief synchronous spin for transient Windows rename locks
-      const until = Date.now() + 20 * (attempt + 1)
-      while (Date.now() < until) {
-        // wait
-      }
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, 20 * (attempt + 1)),
+      )
     }
   }
   throw lastErr
 }
 
-function writeFileAtomic(filePath: string, data: Buffer | string): void {
+function writeFileAtomicSync(filePath: string, data: Buffer | string): void {
   mkdirSync(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`
   try {
     writeFileSync(tmpPath, data)
-    renameSyncWithRetry(tmpPath, filePath)
+    renameSync(tmpPath, filePath)
   } catch (err) {
     try {
       if (existsSync(tmpPath)) unlinkSync(tmpPath)
@@ -300,477 +399,307 @@ function writeFileAtomic(filePath: string, data: Buffer | string): void {
   }
 }
 
-function listFilesRelative(baseDir: string, subDirName: string): string[] {
+async function writeFileAtomic(
+  filePath: string,
+  data: Buffer | string,
+): Promise<void> {
+  mkdirSync(dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`
+  try {
+    writeFileSync(tmpPath, data)
+    await renameWithRetry(tmpPath, filePath)
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath)
+    } catch {
+      // ignore cleanup error
+    }
+    throw err
+  }
+}
+
+function listFilesRelativeSafe(
+  baseDir: string,
+  subDirName: string,
+  ts: string,
+): { files: string[]; issues: CasePackageError[] } {
   const fullSub = join(baseDir, subDirName)
-  if (!existsSync(fullSub)) return []
-  const results: string[] = []
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir)) {
+  const files: string[] = []
+  const issues: CasePackageError[] = []
+
+  let rootStat
+  try {
+    rootStat = lstatSync(fullSub)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === "ENOENT") return { files, issues }
+    issues.push({
+      code: "STORAGE_IO_ERROR",
+      message: `Unable to inspect ${subDirName} directory (${code ?? "IO"}).`,
+      canRetry: true,
+      occurredAt: ts,
+    })
+    return { files, issues }
+  }
+
+  if (rootStat.isSymbolicLink()) {
+    issues.push({
+      code: "PATH_TRAVERSAL_REJECTED",
+      message: `Symbolic link directory prohibited for ${subDirName}.`,
+      canRetry: true,
+      occurredAt: ts,
+    })
+    return { files, issues }
+  }
+  if (!rootStat.isDirectory()) {
+    issues.push({
+      code: "FILE_DIGEST_MISMATCH",
+      message: `Expected ${subDirName} to be a directory.`,
+      canRetry: true,
+      occurredAt: ts,
+    })
+    return { files, issues }
+  }
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 8) {
+      issues.push({
+        code: "UNEXPECTED_PACK_FILE",
+        message: `Directory nesting in ${subDirName} exceeds maximum depth.`,
+        canRetry: true,
+        occurredAt: ts,
+      })
+      return
+    }
+    let dirEntries: string[]
+    try {
+      dirEntries = readdirSync(dir)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      issues.push({
+        code: "STORAGE_IO_ERROR",
+        message: `Unable to list directory contents in ${subDirName} (${code ?? "IO"}).`,
+        canRetry: true,
+        occurredAt: ts,
+      })
+      return
+    }
+
+    for (const entry of dirEntries) {
       const full = join(dir, entry)
-      const st = statSync(full)
-      if (st.isDirectory()) {
-        walk(full)
+      const rel = normalizeRelativePath(relative(baseDir, full))
+      const safeRel = toSafeRelativePath(rel)
+      let st
+      try {
+        st = lstatSync(full)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        issues.push({
+          code: "STORAGE_IO_ERROR",
+          message: `Unable to stat entry in ${subDirName} (${code ?? "IO"}).`,
+          canRetry: true,
+          ...(safeRel ? { relativePath: safeRel } : {}),
+          occurredAt: ts,
+        })
+        continue
+      }
+
+      if (st.isSymbolicLink()) {
+        issues.push({
+          code: "PATH_TRAVERSAL_REJECTED",
+          message: `Symbolic link detected in ${subDirName} directory.`,
+          canRetry: true,
+          ...(safeRel ? { relativePath: safeRel } : {}),
+          occurredAt: ts,
+        })
+      } else if (st.isDirectory()) {
+        walk(full, depth + 1)
       } else if (st.isFile()) {
-        results.push(normalizeRelativePath(relative(baseDir, full)))
+        files.push(rel)
+      } else {
+        issues.push({
+          code: "UNEXPECTED_PACK_FILE",
+          message: `Non-regular file entry detected in ${subDirName} directory.`,
+          canRetry: true,
+          ...(safeRel ? { relativePath: safeRel } : {}),
+          occurredAt: ts,
+        })
       }
     }
   }
-  walk(fullSub)
-  return results.sort()
+
+  walk(fullSub, 0)
+  return { files: files.sort(), issues }
 }
 
-function hasNestedLocalPath(value: unknown): boolean {
-  if (typeof value === "string") {
-    return containsLocalFilesystemPath(value)
-  }
-  if (Array.isArray(value)) {
-    return value.some((v) => hasNestedLocalPath(v))
-  }
-  if (value !== null && typeof value === "object") {
-    return Object.values(value).some((v) => hasNestedLocalPath(v))
-  }
-  return false
-}
-
-function parseZipEntries(
-  zipBuf: Buffer,
-  maxTotalUncompressedBytes: number,
-): Array<{ name: string; isDir: boolean; data: Buffer }> {
-  if (zipBuf.byteLength < 22) {
-    throw new CasePackageFailure(
-      "INVALID_ARCHIVE",
-      "Downloaded series payload is not a valid ZIP archive.",
-    )
-  }
-
-  // Locate End of Central Directory (EOCD) scanning backward
-  const minOffset = Math.max(0, zipBuf.byteLength - 65_557)
-  let eocdOffset = -1
-  for (let i = zipBuf.byteLength - 22; i >= minOffset; i -= 1) {
-    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
-      const commentLen = zipBuf.readUInt16LE(i + 20)
-      if (i + 22 + commentLen === zipBuf.byteLength) {
-        eocdOffset = i
-        break
-      }
-    }
-  }
-  if (eocdOffset === -1) {
-    throw new CasePackageFailure(
-      "INVALID_ARCHIVE",
-      "ZIP archive is missing a valid End of Central Directory record.",
-    )
-  }
-
-  let totalEntries = zipBuf.readUInt16LE(eocdOffset + 10)
-  let cdSize = zipBuf.readUInt32LE(eocdOffset + 12)
-  let cdOffset = zipBuf.readUInt32LE(eocdOffset + 16)
-
-  // Support ZIP64 EOCD if sentinel values are present
+function validateContentOrigins(
+  contentOrigins: unknown,
+  ts: string,
+): CasePackageError[] {
+  const issues: CasePackageError[] = []
   if (
-    totalEntries === 0xffff ||
-    cdSize === 0xffffffff ||
-    cdOffset === 0xffffffff
+    !contentOrigins ||
+    typeof contentOrigins !== "object" ||
+    Array.isArray(contentOrigins)
   ) {
-    const locOffset = eocdOffset - 20
-    if (locOffset >= 0 && zipBuf.readUInt32LE(locOffset) === 0x07064b50) {
-      const zip64EocdOffset = Number(zipBuf.readBigUInt64LE(locOffset + 8))
-      if (
-        zip64EocdOffset >= 0 &&
-        zip64EocdOffset + 56 <= zipBuf.byteLength &&
-        zipBuf.readUInt32LE(zip64EocdOffset) === 0x06064b50
-      ) {
-        totalEntries = Number(zipBuf.readBigUInt64LE(zip64EocdOffset + 32))
-        cdSize = Number(zipBuf.readBigUInt64LE(zip64EocdOffset + 40))
-        cdOffset = Number(zipBuf.readBigUInt64LE(zip64EocdOffset + 48))
-      }
-    }
+    issues.push({
+      code: "INVALID_CONTENT_ORIGINS",
+      message:
+        "contentOrigins must be an object classifying all five required content categories.",
+      canRetry: true,
+      relativePath: "pack-manifest.json",
+      occurredAt: ts,
+    })
+    return issues
   }
 
-  if (cdOffset < 0 || cdOffset + cdSize > zipBuf.byteLength) {
-    throw new CasePackageFailure(
-      "INVALID_ARCHIVE",
-      "ZIP central directory bounds exceed archive size.",
-    )
-  }
-
-  const entries: Array<{ name: string; isDir: boolean; data: Buffer }> = []
-  let cursor = cdOffset
-  let totalUncompressed = 0
-
-  for (let idx = 0; idx < totalEntries; idx += 1) {
-    if (
-      cursor + 46 > zipBuf.byteLength ||
-      zipBuf.readUInt32LE(cursor) !== 0x02014b50
-    ) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "Corrupted ZIP central directory entry header.",
-      )
-    }
-
-    const method = zipBuf.readUInt16LE(cursor + 10)
-    const expectedCrc = zipBuf.readUInt32LE(cursor + 16)
-    let compressedSize = zipBuf.readUInt32LE(cursor + 20)
-    let uncompressedSize = zipBuf.readUInt32LE(cursor + 24)
-    const nameLen = zipBuf.readUInt16LE(cursor + 28)
-    const extraLen = zipBuf.readUInt16LE(cursor + 30)
-    const commentLen = zipBuf.readUInt16LE(cursor + 32)
-    let localHeaderOffset = zipBuf.readUInt32LE(cursor + 42)
-
-    const nameStart = cursor + 46
-    const extraStart = nameStart + nameLen
-    const nextCursor = extraStart + extraLen + commentLen
-    if (nextCursor > zipBuf.byteLength) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "ZIP central directory entry extends past end of archive.",
-      )
-    }
-
-    const name = zipBuf.subarray(nameStart, extraStart).toString("utf8")
-
-    // Check ZIP64 extra field (0x0001) if needed
-    if (
-      uncompressedSize === 0xffffffff ||
-      compressedSize === 0xffffffff ||
-      localHeaderOffset === 0xffffffff
-    ) {
-      let ex = extraStart
-      const exEnd = extraStart + extraLen
-      while (ex + 4 <= exEnd) {
-        const headerId = zipBuf.readUInt16LE(ex)
-        const dataSize = zipBuf.readUInt16LE(ex + 2)
-        ex += 4
-        if (headerId === 0x0001 && ex + dataSize <= exEnd) {
-          let fieldPos = ex
-          if (uncompressedSize === 0xffffffff && fieldPos + 8 <= ex + dataSize) {
-            uncompressedSize = Number(zipBuf.readBigUInt64LE(fieldPos))
-            fieldPos += 8
-          }
-          if (compressedSize === 0xffffffff && fieldPos + 8 <= ex + dataSize) {
-            compressedSize = Number(zipBuf.readBigUInt64LE(fieldPos))
-            fieldPos += 8
-          }
-          if (localHeaderOffset === 0xffffffff && fieldPos + 8 <= ex + dataSize) {
-            localHeaderOffset = Number(zipBuf.readBigUInt64LE(fieldPos))
-          }
-          break
-        }
-        ex += dataSize
-      }
-    }
-
-    cursor = nextCursor
-
-    const isDir = name.endsWith("/")
-    if (isDir) {
-      entries.push({ name, isDir: true, data: Buffer.alloc(0) })
+  const map = contentOrigins as Record<string, Record<string, unknown> | undefined>
+  for (const cat of REQUIRED_CONTENT_ORIGIN_CATEGORIES) {
+    const entry = map[cat]
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      issues.push({
+        code: "INVALID_CONTENT_ORIGINS",
+        message: `Missing required content origin classification: ${cat}.`,
+        canRetry: true,
+        relativePath: "pack-manifest.json",
+        occurredAt: ts,
+      })
       continue
     }
-
-    totalUncompressed += uncompressedSize
-    if (totalUncompressed > maxTotalUncompressedBytes) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "ZIP archive uncompressed payload exceeds safety limit.",
-      )
+    if (entry.category !== cat) {
+      issues.push({
+        code: "INVALID_CONTENT_ORIGINS",
+        message: `Origin entry category mismatch for ${cat}.`,
+        canRetry: true,
+        relativePath: "pack-manifest.json",
+        occurredAt: ts,
+      })
     }
-
     if (
-      localHeaderOffset + 30 > zipBuf.byteLength ||
-      zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50
+      typeof entry.displayLabelZh !== "string" ||
+      entry.displayLabelZh.trim().length === 0
     ) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "ZIP local file header is missing or invalid.",
-      )
+      issues.push({
+        code: "INVALID_CONTENT_ORIGINS",
+        message: `Missing displayLabelZh for origin category ${cat}.`,
+        canRetry: true,
+        relativePath: "pack-manifest.json",
+        occurredAt: ts,
+      })
     }
-
-    const localNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26)
-    const localExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28)
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
-    const dataEnd = dataStart + compressedSize
-    if (dataEnd > zipBuf.byteLength) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "ZIP entry compressed data extends past end of archive.",
-      )
-    }
-
-    const compressedSlice = zipBuf.subarray(dataStart, dataEnd)
-    let rawData: Buffer
-    if (method === 0) {
-      rawData = Buffer.from(compressedSlice)
-    } else if (method === 8) {
-      try {
-        rawData = inflateRawSync(compressedSlice)
-      } catch {
-        throw new CasePackageFailure(
-          "INVALID_ARCHIVE",
-          "Failed to decompress DEFLATE entry in ZIP archive.",
-        )
-      }
-    } else {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        `Unsupported ZIP compression method (${method}).`,
-      )
-    }
-
-    if (rawData.byteLength !== uncompressedSize) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "ZIP entry uncompressed size mismatch.",
-      )
-    }
-    const actualCrc = crc32(rawData) >>> 0
-    if (actualCrc !== expectedCrc) {
-      throw new CasePackageFailure(
-        "INVALID_ARCHIVE",
-        "ZIP entry CRC-32 checksum mismatch.",
-      )
-    }
-
-    entries.push({ name, isDir: false, data: rawData })
   }
 
-  return entries
-}
+  const origImg = map["original-imaging"]
+  if (origImg && (origImg.included !== true || origImg.immutable !== true)) {
+    issues.push({
+      code: "INVALID_CONTENT_ORIGINS",
+      message: "original-imaging must have included=true and immutable=true.",
+      canRetry: true,
+      relativePath: "pack-manifest.json",
+      occurredAt: ts,
+    })
+  }
 
-function extractDicomSopInstanceUid(raw: Buffer): string | null {
+  const refSeg = map["reference-segmentation"]
   if (
-    raw.byteLength < 136 ||
-    raw.subarray(128, 132).toString("ascii") !== "DICM"
+    refSeg &&
+    (refSeg.included !== true ||
+      refSeg.immutable !== true ||
+      refSeg.approvedByDefault !== false)
   ) {
-    return null
+    issues.push({
+      code: "INVALID_CONTENT_ORIGINS",
+      message:
+        "reference-segmentation must have included=true, immutable=true, and approvedByDefault=false.",
+      canRetry: true,
+      relativePath: "pack-manifest.json",
+      occurredAt: ts,
+    })
   }
 
-  let offset = 132
-  let mediaStorageUid: string | null = null
-  const limit = Math.min(raw.byteLength, 256 * 1024)
-
-  while (offset + 8 <= limit) {
-    const group = raw.readUInt16LE(offset)
-    const element = raw.readUInt16LE(offset + 2)
-    // Stop before pixel data
-    if (group === 0x7fe0 && element === 0x0010) {
-      break
-    }
-
-    const vr0 = raw[offset + 4]!
-    const vr1 = raw[offset + 5]!
-    const isAsciiUpper =
-      vr0 >= 0x41 && vr0 <= 0x5a && vr1 >= 0x41 && vr1 <= 0x5a
-    if (!isAsciiUpper) {
-      break
-    }
-
-    const vr = String.fromCharCode(vr0, vr1)
-    let valueLen: number
-    let valueStart: number
-    if (FOUR_BYTE_LENGTH_VRS.has(vr)) {
-      if (offset + 12 > limit) break
-      valueLen = raw.readUInt32LE(offset + 8)
-      valueStart = offset + 12
-    } else {
-      valueLen = raw.readUInt16LE(offset + 6)
-      valueStart = offset + 8
-    }
-
-    if (valueLen === 0xffffffff) {
-      // Undefined-length sequence/item: stop scanning once past meta header
-      break
-    }
-
-    const valueEnd = valueStart + valueLen
-    if (valueEnd > raw.byteLength) {
-      break
-    }
-
-    if (group === 0x0002 && element === 0x0003) {
-      const candidate = raw
-        .subarray(valueStart, valueEnd)
-        .toString("ascii")
-        .replace(/[\0\s]+$/g, "")
-        .trim()
-      if (DICOM_UID_RE.test(candidate)) {
-        mediaStorageUid = candidate
-      }
-    } else if (group === 0x0008 && element === 0x0018) {
-      const candidate = raw
-        .subarray(valueStart, valueEnd)
-        .toString("ascii")
-        .replace(/[\0\s]+$/g, "")
-        .trim()
-      if (DICOM_UID_RE.test(candidate)) {
-        return candidate
-      }
-    }
-
-    offset = valueEnd
+  const initScene = map["initial-display-scene"]
+  if (
+    initScene &&
+    (initScene.included !== true || initScene.presentationOnly !== true)
+  ) {
+    issues.push({
+      code: "INVALID_CONTENT_ORIGINS",
+      message:
+        "initial-display-scene must have included=true and presentationOnly=true.",
+      canRetry: true,
+      relativePath: "pack-manifest.json",
+      occurredAt: ts,
+    })
   }
 
-  return mediaStorageUid
+  const pred = map.prediction
+  if (
+    pred &&
+    (pred.included !== false || pred.status !== "none" || pred.modelCount !== 0)
+  ) {
+    issues.push({
+      code: "INVALID_CONTENT_ORIGINS",
+      message:
+        "Zero-model pack must declare prediction with included=false, status='none', and modelCount=0.",
+      canRetry: true,
+      relativePath: "pack-manifest.json",
+      occurredAt: ts,
+    })
+  }
+
+  const manual = map["manual-human-edit"]
+  if (
+    manual &&
+    (manual.included !== false || manual.initialState !== "empty")
+  ) {
+    issues.push({
+      code: "INVALID_CONTENT_ORIGINS",
+      message:
+        "Default pack must declare manual-human-edit with included=false and initialState='empty'.",
+      canRetry: true,
+      relativePath: "pack-manifest.json",
+      occurredAt: ts,
+    })
+  }
+
+  return issues
 }
 
-function makePngChunk(type: string, data: Buffer): Buffer {
-  const typeBuf = Buffer.from(type, "ascii")
-  const lenBuf = Buffer.alloc(4)
-  lenBuf.writeUInt32BE(data.byteLength, 0)
-  const crcInput = Buffer.concat([typeBuf, data])
-  const crcBuf = Buffer.alloc(4)
-  crcBuf.writeUInt32BE(crc32(crcInput) >>> 0, 0)
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf])
-}
-
-function generateDeterministicPreviewPng(
-  caseId: string,
-  caseVersion: string,
-  isSynthetic: boolean,
-): Buffer {
-  const width = 160
-  const height = 120
-  const stride = 1 + width * 3
-  const raw = Buffer.alloc(stride * height)
-  const seed = createHash("sha256")
-    .update(`${caseId}@${caseVersion}`)
-    .digest()
-  const accentShift = (seed[0]! % 24) - 12
-
-  for (let y = 0; y < height; y += 1) {
-    const rowStart = y * stride
-    raw[rowStart] = 0 // PNG filter type 0 (None)
-    const ny = (y - height / 2) / (height / 2)
-
-    for (let x = 0; x < width; x += 1) {
-      const nx = (x - width / 2) / (width / 2)
-      let r = 15
-      let g = 18
-      let b = 24
-
-      if (isSynthetic) {
-        // Stylized synthetic phantom: calibrated dark background + grid + concentric organs
-        const onGrid = x % 20 === 0 || y % 20 === 0
-        if (onGrid) {
-          r = 26
-          g = 34
-          b = 46
-        }
-        const bodyDist = (nx * nx) / 0.64 + (ny * ny) / 0.56
-        if (bodyDist <= 1.0) {
-          r = 46
-          g = 58
-          b = 72
-        }
-        const liverDist =
-          ((nx + 0.14) * (nx + 0.14)) / 0.22 +
-          ((ny + 0.04) * (ny + 0.04)) / 0.18
-        if (liverDist <= 1.0) {
-          r = 62
-          g = 118 + accentShift
-          b = 114
-        }
-        const lesionDist =
-          ((nx + 0.24) * (nx + 0.24)) / 0.025 +
-          ((ny - 0.08) * (ny - 0.08)) / 0.025
-        if (lesionDist <= 1.0) {
-          r = 224
-          g = 178
-          b = 58
-        }
-      } else {
-        // Stylized axial CT liver silhouette + 5-segment accents (CRLM-CT-1005)
-        const torsoDist = (nx * nx) / 0.72 + (ny * ny) / 0.58
-        if (torsoDist <= 1.0) {
-          const intensity = Math.round(
-            38 + 30 * Math.max(0, 1 - torsoDist),
-          )
-          r = intensity
-          g = intensity + 2
-          b = intensity + 6
-        }
-        // Liver lobe (left side of axial image = patient right)
-        const liverDist =
-          ((nx + 0.24) * (nx + 0.24)) / 0.22 +
-          ((ny + 0.06) * (ny + 0.06)) / 0.2
-        if (liverDist <= 1.0) {
-          r = 152 + accentShift
-          g = 78
-          b = 64
-        }
-        // Remnant lobe
-        const remnantDist =
-          ((nx + 0.04) * (nx + 0.04)) / 0.09 +
-          ((ny + 0.1) * (ny + 0.1)) / 0.1
-        if (remnantDist <= 1.0) {
-          r = 56
-          g = 136
-          b = 128
-        }
-        // Hepatic & portal vessels
-        const vesselDist =
-          ((nx + 0.12) * (nx + 0.12)) / 0.008 +
-          ((ny + 0.02) * (ny + 0.02)) / 0.014
-        if (vesselDist <= 1.0) {
-          r = 72
-          g = 132
-          b = 216
-        }
-        // Tumor_1 highlight
-        const tumorDist =
-          ((nx + 0.34) * (nx + 0.34)) / 0.022 +
-          ((ny - 0.06) * (ny - 0.06)) / 0.022
-        if (tumorDist <= 1.0) {
-          r = 236
-          g = 198
-          b = 52
-        }
-      }
-
-      const px = rowStart + 1 + x * 3
-      raw[px] = Math.max(0, Math.min(255, r))
-      raw[px + 1] = Math.max(0, Math.min(255, g))
-      raw[px + 2] = Math.max(0, Math.min(255, b))
-    }
+function extractDimensionsXYZ(
+  regularGrid: unknown,
+): readonly [number, number, number] | null {
+  if (!regularGrid || typeof regularGrid !== "object") return null
+  const dims = (regularGrid as { dimensionsXYZ?: unknown }).dimensionsXYZ
+  if (
+    Array.isArray(dims) &&
+    dims.length === 3 &&
+    dims.every((n) => typeof n === "number" && Number.isInteger(n) && n > 0)
+  ) {
+    return [dims[0] as number, dims[1] as number, dims[2] as number]
   }
-
-  const ihdr = Buffer.alloc(13)
-  ihdr.writeUInt32BE(width, 0)
-  ihdr.writeUInt32BE(height, 4)
-  ihdr[8] = 8 // bit depth
-  ihdr[9] = 2 // RGB color type
-  ihdr[10] = 0 // compression
-  ihdr[11] = 0 // filter
-  ihdr[12] = 0 // interlace
-
-  const idat = deflateSync(raw)
-  const signature = Buffer.from([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  ])
-
-  return Buffer.concat([
-    signature,
-    makePngChunk("IHDR", ihdr),
-    makePngChunk("IDAT", idat),
-    makePngChunk("IEND", Buffer.alloc(0)),
-  ])
+  return null
 }
 
 function findFixturesRoot(): string {
   const candidates = [
-    resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "fixtures"),
+    resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+      "..",
+      "fixtures",
+    ),
     resolve(process.cwd(), "fixtures"),
     resolve(process.cwd(), "..", "..", "fixtures"),
   ]
   for (const cand of candidates) {
-    if (
-      existsSync(join(cand, "default-case-crlm-ct-1005", "manifest.json"))
-    ) {
+    if (existsSync(join(cand, "default-case-crlm-ct-1005", "manifest.json"))) {
       return cand
     }
   }
-  throw new Error("Authoritative fixtures/default-case-crlm-ct-1005/manifest.json not found.")
+  throw new Error(
+    "Authoritative fixtures/default-case-crlm-ct-1005/manifest.json not found.",
+  )
 }
 
 interface RawDefaultCaseManifest {
@@ -906,6 +835,8 @@ function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
       volumeMl: seg.volumeMl,
     })),
     initialDisplayScene,
+    initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
+    regularGridDimensionsXYZ: extractDimensionsXYZ(parsed.regularGrid),
     licenseNoticeText,
     licenseNoticeByteLength:
       parsed.files.licenseNotice?.byteLength ?? licenseBuf.byteLength,
@@ -1041,6 +972,8 @@ function buildSyntheticFallbackDefinition(): ResolvedCasePackageDefinition {
     },
     referenceMetrics,
     initialDisplayScene,
+    initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
+    regularGridDimensionsXYZ: [64, 64, 32],
     licenseNoticeText,
     licenseNoticeByteLength: licenseBuf.byteLength,
     licenseNoticeSha256: sha256Buffer(licenseBuf),
@@ -1128,6 +1061,7 @@ function applyManifestOverride(
     },
     referenceMetrics,
     initialDisplayScene,
+    initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
     licenseNoticeText,
     licenseNoticeByteLength: licenseBuf.byteLength,
     licenseNoticeSha256: sha256Buffer(licenseBuf),
@@ -1190,7 +1124,8 @@ function buildProgress(
   if (state.cacheStatus === "ready") {
     percent = 100
   } else if (totalBytes > 0) {
-    const weighted = verifiedBytes + Math.max(0, downloadedBytes - verifiedBytes) * 0.5
+    const weighted =
+      verifiedBytes + Math.max(0, downloadedBytes - verifiedBytes) * 0.5
     percent = Math.min(99, Math.round((weighted / totalBytes) * 1000) / 10)
   }
 
@@ -1232,6 +1167,7 @@ export class CasePackageManager {
     caseVersion: string,
   ) => number
   private readonly now: () => Date
+  private readonly downloadTimeoutMs: number
 
   private readonly definitions = new Map<string, ResolvedCasePackageDefinition>()
   private readonly definitionOrder: string[] = []
@@ -1239,6 +1175,8 @@ export class CasePackageManager {
   private readonly lastKnownGoodByCaseId = new Map<string, string | null>()
   private readonly verifiedBundledDirs = new Map<string, string>()
   private readonly activeTasks = new Map<string, ActiveTask>()
+  private readonly operationLocks = new Map<string, Promise<void>>()
+  private readonly fsPublishLocks = new Map<string, Promise<void>>()
   private readonly previewCache = new Map<string, Buffer>()
   private closed = false
 
@@ -1253,6 +1191,8 @@ export class CasePackageManager {
     this.countAssociatedProjects =
       options.countAssociatedProjects ?? (() => 0)
     this.now = options.now ?? (() => new Date())
+    this.downloadTimeoutMs =
+      options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS
 
     const defaultClinical = loadDefaultClinicalDefinition()
     const syntheticFallback = buildSyntheticFallbackDefinition()
@@ -1294,6 +1234,38 @@ export class CasePackageManager {
     this.definitions.set(def.key, def)
   }
 
+  private withKeyLock<T>(
+    lockMap: Map<string, Promise<void>>,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = lockMap.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolveLock) => {
+      release = resolveLock
+    })
+    const chained = prev.then(() => current)
+    lockMap.set(key, chained)
+    return prev.then(async () => {
+      try {
+        return await fn()
+      } finally {
+        release()
+        if (lockMap.get(key) === chained) {
+          lockMap.delete(key)
+        }
+      }
+    })
+  }
+
+  private runSerialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    return this.withKeyLock(this.operationLocks, key, fn)
+  }
+
+  private runPublishCritical<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    return this.withKeyLock(this.fsPublishLocks, key, fn)
+  }
+
   private nowIso(): string {
     return this.now().toISOString()
   }
@@ -1306,12 +1278,12 @@ export class CasePackageManager {
     return join(this.caseCacheDir, "published", caseId, caseVersion)
   }
 
-  private stagingCaseDirFor(caseId: string): string {
-    return join(this.caseCacheDir, "staging", caseId)
+  private stagingVersionDirFor(caseId: string, caseVersion: string): string {
+    return join(this.caseCacheDir, "staging", caseId, caseVersion)
   }
 
-  private quarantineCaseDirFor(caseId: string): string {
-    return join(this.caseCacheDir, "quarantine", caseId)
+  private quarantineVersionDirFor(caseId: string, caseVersion: string): string {
+    return join(this.caseCacheDir, "quarantine", caseId, caseVersion)
   }
 
   private resolveBundledPackCandidateDir(
@@ -1320,12 +1292,22 @@ export class CasePackageManager {
     if (!this.bundledCasePacksDir || !existsSync(this.bundledCasePacksDir)) {
       return null
     }
-    const candidates = [
-      join(this.bundledCasePacksDir, def.caseId, def.caseVersion),
+    // If explicit <bundledCasePacksDir>/<caseId>/<version> exists, ALWAYS return it
+    // so missing/corrupt/version-mismatched pack-manifest.json surfaces as "corrupt".
+    const explicitVersionDir = join(
+      this.bundledCasePacksDir,
+      def.caseId,
+      def.caseVersion,
+    )
+    if (existsSync(explicitVersionDir)) {
+      return explicitVersionDir
+    }
+
+    const fallbacks = [
       join(this.bundledCasePacksDir, def.caseId),
       this.bundledCasePacksDir,
     ]
-    for (const cand of candidates) {
+    for (const cand of fallbacks) {
       const manifestFile = join(cand, "pack-manifest.json")
       if (!existsSync(manifestFile)) continue
       try {
@@ -1337,10 +1319,7 @@ export class CasePackageManager {
           return cand
         }
       } catch {
-        // Still return candidate if path matches explicit <caseId>/<version> layout so corruption is surfaced!
-        if (cand === join(this.bundledCasePacksDir, def.caseId, def.caseVersion)) {
-          return cand
-        }
+        continue
       }
     }
     return null
@@ -1351,7 +1330,11 @@ export class CasePackageManager {
     if (!existsSync(path)) return null
     try {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as PersistedStateFile
-      if (parsed && parsed.schemaVersion === 1 && typeof parsed.packages === "object") {
+      if (
+        parsed &&
+        parsed.schemaVersion === 1 &&
+        typeof parsed.packages === "object"
+      ) {
         return parsed
       }
       return null
@@ -1360,7 +1343,7 @@ export class CasePackageManager {
     }
   }
 
-  private persistState(): void {
+  private buildStatePayload(): string {
     const payload: PersistedStateFile = {
       schemaVersion: 1,
       lastKnownGoodByCaseId: Object.fromEntries(
@@ -1368,10 +1351,15 @@ export class CasePackageManager {
       ),
       packages: Object.fromEntries(this.states.entries()),
     }
-    writeFileAtomic(
-      this.stateFilePath(),
-      `${JSON.stringify(payload, null, 2)}\n`,
-    )
+    return `${JSON.stringify(payload, null, 2)}\n`
+  }
+
+  private persistStateSync(): void {
+    writeFileAtomicSync(this.stateFilePath(), this.buildStatePayload())
+  }
+
+  private async persistState(): Promise<void> {
+    await writeFileAtomic(this.stateFilePath(), this.buildStatePayload())
   }
 
   private makeDefaultState(
@@ -1430,7 +1418,7 @@ export class CasePackageManager {
             prior?.updatedAt ?? this.nowIso(),
           )
         } else {
-          this.quarantinePublishedDir(def.caseId, def.caseVersion)
+          this.quarantinePublishedDirSync(def.caseId, def.caseVersion)
           this.applyCorruptionState(state, def, result.issues)
           stateDirty = true
         }
@@ -1452,7 +1440,6 @@ export class CasePackageManager {
         continue
       }
 
-      // Check resumable staging checkpoints persisted across restarts
       if (prior && prior.manifestSha256 === def.manifestSha256) {
         state.stagingAttemptDirName = prior.stagingAttemptDirName
         state.updatedAt = prior.updatedAt
@@ -1484,58 +1471,75 @@ export class CasePackageManager {
           prior.cacheStatus === "downloading" ||
           prior.cacheStatus === "verifying"
         ) {
-          state.cacheStatus = anySeriesVerified || prior.cacheStatus === "paused"
-            ? "paused"
-            : "not_cached"
+          state.cacheStatus =
+            anySeriesVerified || prior.cacheStatus === "paused"
+              ? "paused"
+              : "not_cached"
           state.lastError = null
         } else if (
           prior.cacheStatus === "failed" ||
           prior.cacheStatus === "corrupt"
         ) {
           state.cacheStatus = prior.cacheStatus
+        } else if (prior.cacheStatus === "ready") {
+          // Persisted as ready, but published dir is missing on disk at boot
+          stateDirty = true
+          this.applyCorruptionState(state, def, [
+            {
+              code: "MISSING_PACK_FILE",
+              message: "Previously published case package directory is missing.",
+              canRetry: true,
+              occurredAt: this.nowIso(),
+            },
+          ])
         }
       }
 
       this.states.set(key, state)
     }
 
-    // Reconcile lastKnownGoodByCaseId if a previously recorded version was quarantined on boot
+    // Reconcile lastKnownGoodByCaseId against actually intact published/bundled versions
     for (const caseId of new Set(
       [...this.definitions.values()].map((d) => d.caseId),
     )) {
+      const before = this.lastKnownGoodByCaseId.get(caseId) ?? null
       this.reconcileLastKnownGoodForCase(caseId)
+      const after = this.lastKnownGoodByCaseId.get(caseId) ?? null
+      if (persisted && before !== after) {
+        stateDirty = true
+      }
     }
 
     if (stateDirty) {
-      this.persistState()
+      this.persistStateSync()
     }
   }
 
-  private reconcileLastKnownGoodForCase(
+  private computeIntactLastKnownGoodForCase(
     caseId: string,
-    corruptedVersion?: string,
-  ): void {
-    const current = this.lastKnownGoodByCaseId.get(caseId) ?? null
-    if (corruptedVersion && current === corruptedVersion) {
-      // Prefer any other currently valid/published version of this caseId
-      const otherReady = [...this.definitions.values()]
-        .filter(
-          (d) =>
-            d.caseId === caseId &&
-            d.caseVersion !== corruptedVersion &&
-            this.states.get(d.key)?.cacheStatus === "ready" &&
-            this.isPublishedAvailable(d),
-        )
-        .map((d) => d.caseVersion)
-        .sort()
-      if (otherReady.length > 0) {
-        this.lastKnownGoodByCaseId.set(
-          caseId,
-          otherReady[otherReady.length - 1]!,
-        )
-      }
-      // Otherwise preserve current as the historical last known good version
-    }
+    excludeVersion?: string,
+  ): string | null {
+    const intactVersions = [...this.definitions.values()]
+      .filter(
+        (d) =>
+          d.caseId === caseId &&
+          d.caseVersion !== excludeVersion &&
+          this.states.get(d.key)?.cacheStatus === "ready" &&
+          this.isPublishedAvailable(d),
+      )
+      .map((d) => d.caseVersion)
+      .sort(compareSemver)
+
+    return intactVersions.length > 0
+      ? intactVersions[intactVersions.length - 1]!
+      : null
+  }
+
+  private reconcileLastKnownGoodForCase(caseId: string): void {
+    this.lastKnownGoodByCaseId.set(
+      caseId,
+      this.computeIntactLastKnownGoodForCase(caseId),
+    )
   }
 
   private applyCorruptionState(
@@ -1571,17 +1575,31 @@ export class CasePackageManager {
         : "pending",
       error: issues.find((i) => i.relativePath?.startsWith("seg/")) ?? null,
     }
-    this.reconcileLastKnownGoodForCase(def.caseId, def.caseVersion)
+    this.reconcileLastKnownGoodForCase(def.caseId)
   }
 
-  private quarantinePublishedDir(caseId: string, caseVersion: string): void {
+  private quarantinePublishedDirSync(
+    caseId: string,
+    caseVersion: string,
+  ): void {
     const publishedDir = this.publishedDirFor(caseId, caseVersion)
     if (!existsSync(publishedDir)) return
-    const quarantineParent = this.quarantineCaseDirFor(caseId)
+    const quarantineParent = this.quarantineVersionDirFor(caseId, caseVersion)
     mkdirSync(quarantineParent, { recursive: true })
     const stamp = `${Date.now()}-${randomBytes(4).toString("hex")}`
-    const target = join(quarantineParent, `${caseVersion}-${stamp}`)
-    renameSyncWithRetry(publishedDir, target)
+    renameSync(publishedDir, join(quarantineParent, stamp))
+  }
+
+  private async quarantinePublishedDir(
+    caseId: string,
+    caseVersion: string,
+  ): Promise<void> {
+    const publishedDir = this.publishedDirFor(caseId, caseVersion)
+    if (!existsSync(publishedDir)) return
+    const quarantineParent = this.quarantineVersionDirFor(caseId, caseVersion)
+    mkdirSync(quarantineParent, { recursive: true })
+    const stamp = `${Date.now()}-${randomBytes(4).toString("hex")}`
+    await renameWithRetry(publishedDir, join(quarantineParent, stamp))
   }
 
   private resolveExistingStagingDir(
@@ -1590,9 +1608,11 @@ export class CasePackageManager {
   ): string | null {
     if (!state.stagingAttemptDirName) return null
     if (!isSafeRelativePath(state.stagingAttemptDirName)) return null
-    const stagingCaseRoot = resolve(this.stagingCaseDirFor(def.caseId))
-    const candidate = resolve(stagingCaseRoot, state.stagingAttemptDirName)
-    const rel = relative(stagingCaseRoot, candidate)
+    const stagingVersionRoot = resolve(
+      this.stagingVersionDirFor(def.caseId, def.caseVersion),
+    )
+    const candidate = resolve(stagingVersionRoot, state.stagingAttemptDirName)
+    const rel = relative(stagingVersionRoot, candidate)
     if (rel.startsWith("..") || isAbsolute(rel)) return null
     return existsSync(candidate) ? candidate : null
   }
@@ -1609,7 +1629,7 @@ export class CasePackageManager {
     state.series.ct = makeInitialSeriesProgress(def, "ct", true, timestamp)
     state.series.seg = makeInitialSeriesProgress(def, "seg", true, timestamp)
     state.updatedAt = timestamp
-    this.lastKnownGoodByCaseId.set(def.caseId, def.caseVersion)
+    this.reconcileLastKnownGoodForCase(def.caseId)
   }
 
   private buildActionResult(
@@ -1617,12 +1637,13 @@ export class CasePackageManager {
     accepted: boolean,
     def: ResolvedCasePackageDefinition,
     verificationIssues?: CasePackageError[],
+    detailOverride?: CasePackageDetail,
   ): CasePackageActionData {
     return {
       schemaVersion: SCHEMA_VERSION,
       action,
       accepted,
-      casePackage: this.buildDetail(def),
+      casePackage: detailOverride ?? this.buildDetail(def),
       ...(verificationIssues !== undefined ? { verificationIssues } : {}),
     }
   }
@@ -1657,6 +1678,7 @@ export class CasePackageManager {
 
     for (const entry of expectedEntries) {
       const rel = normalizeRelativePath(entry.relativePath)
+      const safeRel = toSafeRelativePath(rel)
       if (!isSafeRelativePath(rel)) {
         issues.push({
           code: "INVALID_MANIFEST",
@@ -1668,47 +1690,55 @@ export class CasePackageManager {
       }
       expectedRelSet.add(rel)
       const filePath = join(baseDir, rel)
-      if (!existsSync(filePath)) {
+      const readRes = readRegularFileDigestSafe(filePath)
+      if (!readRes.ok) {
         issues.push({
-          code: "MISSING_PACK_FILE",
-          message: `Missing required DICOM file: ${rel}.`,
+          code: readRes.code,
+          message:
+            readRes.code === "MISSING_PACK_FILE"
+              ? `Missing required DICOM file: ${rel}.`
+              : readRes.message,
           canRetry: true,
-          relativePath: rel,
+          ...(safeRel ? { relativePath: safeRel } : {}),
           occurredAt: ts,
         })
         continue
       }
-      const digest = computeFileDigest(filePath)
+
       actualEntries.push({
         relativePath: rel,
-        byteLength: digest.byteLength,
-        sha256: digest.sha256,
+        byteLength: readRes.byteLength,
+        sha256: readRes.sha256,
       })
       if (
-        digest.byteLength !== entry.byteLength ||
-        digest.sha256 !== entry.sha256
+        readRes.byteLength !== entry.byteLength ||
+        readRes.sha256 !== entry.sha256
       ) {
         issues.push({
           code: "FILE_DIGEST_MISMATCH",
           message: `Integrity mismatch detected for ${rel}.`,
           canRetry: true,
-          relativePath: rel,
+          ...(safeRel ? { relativePath: safeRel } : {}),
           occurredAt: ts,
         })
         continue
       }
       verifiedFiles += 1
-      verifiedBytes += digest.byteLength
+      verifiedBytes += readRes.byteLength
     }
 
-    const actualRelFiles = listFilesRelative(baseDir, seriesKey)
-    for (const actualRel of actualRelFiles) {
+    const listed = listFilesRelativeSafe(baseDir, seriesKey, ts)
+    issues.push(...listed.issues)
+    for (const actualRel of listed.files) {
       if (!expectedRelSet.has(actualRel)) {
+        const safeRel = toSafeRelativePath(actualRel)
         issues.push({
           code: "UNEXPECTED_PACK_FILE",
-          message: `Unexpected untracked file found in ${seriesKey} series: ${actualRel}.`,
+          message: safeRel
+            ? `Unexpected untracked file found in ${seriesKey} series: ${safeRel}.`
+            : `Unexpected untracked file found in ${seriesKey} series.`,
           canRetry: true,
-          relativePath: actualRel,
+          ...(safeRel ? { relativePath: safeRel } : {}),
           occurredAt: ts,
         })
       }
@@ -1735,11 +1765,12 @@ export class CasePackageManager {
     seriesKey: CaseSeriesKey,
   ): SeriesCheckpointFile | null {
     const checkpointPath = join(stagingDir, `${seriesKey}.verified.json`)
-    if (!existsSync(checkpointPath)) return null
+    const readRes = readRegularFileDigestSafe(checkpointPath)
+    if (!readRes.ok) return null
     let checkpoint: SeriesCheckpointFile
     try {
       checkpoint = JSON.parse(
-        readFileSync(checkpointPath, "utf8"),
+        readRes.buffer.toString("utf8"),
       ) as SeriesCheckpointFile
     } catch {
       return null
@@ -1768,13 +1799,111 @@ export class CasePackageManager {
     const issues: CasePackageError[] = []
     const ts = this.nowIso()
 
-    // 1. pack-manifest.json
+    // 0. Check pack root directory itself & reject unexpected root-level entries or symlinks
+    let rootStat
+    try {
+      rootStat = lstatSync(packDir)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      return {
+        ok: false,
+        issues: [
+          {
+            code: code === "ENOENT" ? "MISSING_PACK_FILE" : "STORAGE_IO_ERROR",
+            message:
+              code === "ENOENT"
+                ? "Case package directory is missing."
+                : `Unable to inspect case package directory (${code ?? "IO"}).`,
+            canRetry: true,
+            occurredAt: ts,
+          },
+        ],
+        verifiedCtFiles: 0,
+        verifiedCtBytes: 0,
+        verifiedSegFiles: 0,
+        verifiedSegBytes: 0,
+      }
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return {
+        ok: false,
+        issues: [
+          {
+            code: rootStat.isSymbolicLink()
+              ? "PATH_TRAVERSAL_REJECTED"
+              : "FILE_DIGEST_MISMATCH",
+            message: "Case package root must be a regular directory.",
+            canRetry: true,
+            occurredAt: ts,
+          },
+        ],
+        verifiedCtFiles: 0,
+        verifiedCtBytes: 0,
+        verifiedSegFiles: 0,
+        verifiedSegBytes: 0,
+      }
+    }
+
+    try {
+      for (const entryName of readdirSync(packDir)) {
+        const entryFull = join(packDir, entryName)
+        const safeRel = toSafeRelativePath(entryName)
+        let entryStat
+        try {
+          entryStat = lstatSync(entryFull)
+        } catch {
+          issues.push({
+            code: "STORAGE_IO_ERROR",
+            message: "Unable to inspect root entry in case package.",
+            canRetry: true,
+            ...(safeRel ? { relativePath: safeRel } : {}),
+            occurredAt: ts,
+          })
+          continue
+        }
+        if (entryStat.isSymbolicLink()) {
+          issues.push({
+            code: "PATH_TRAVERSAL_REJECTED",
+            message: "Symbolic links are prohibited in case package root.",
+            canRetry: true,
+            ...(safeRel ? { relativePath: safeRel } : {}),
+            occurredAt: ts,
+          })
+          continue
+        }
+        if (!ALLOWED_PACK_ROOT_ENTRIES.has(entryName)) {
+          issues.push({
+            code: "UNEXPECTED_PACK_FILE",
+            message: safeRel
+              ? `Unexpected root-level entry found in pack: ${safeRel}.`
+              : "Unexpected root-level entry found in pack.",
+            canRetry: true,
+            ...(safeRel ? { relativePath: safeRel } : {}),
+            occurredAt: ts,
+          })
+        }
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      issues.push({
+        code: "STORAGE_IO_ERROR",
+        message: `Unable to list case package directory (${code ?? "IO"}).`,
+        canRetry: true,
+        occurredAt: ts,
+      })
+    }
+
+    // 1. pack-manifest.json + contentOrigins
     const packManifestPath = join(packDir, "pack-manifest.json")
     let packManifest: Record<string, unknown> | null = null
-    if (!existsSync(packManifestPath)) {
+    const manifestRead = readRegularFileDigestSafe(packManifestPath)
+    if (!manifestRead.ok) {
       issues.push({
-        code: "MISSING_PACK_FILE",
-        message: "Missing required pack-manifest.json.",
+        code: manifestRead.code,
+        message:
+          manifestRead.code === "MISSING_PACK_FILE"
+            ? "Missing required pack-manifest.json."
+            : manifestRead.message,
         canRetry: true,
         relativePath: "pack-manifest.json",
         occurredAt: ts,
@@ -1782,7 +1911,7 @@ export class CasePackageManager {
     } else {
       try {
         packManifest = JSON.parse(
-          readFileSync(packManifestPath, "utf8"),
+          manifestRead.buffer.toString("utf8"),
         ) as Record<string, unknown>
         if (
           packManifest.manifestSchemaVersion !== 1 ||
@@ -1791,21 +1920,26 @@ export class CasePackageManager {
         ) {
           issues.push({
             code: "PACK_VERSION_MISMATCH",
-            message: "Pack manifest identity or version does not match locked case definition.",
+            message:
+              "Pack manifest identity or version does not match locked case definition.",
             canRetry: true,
             relativePath: "pack-manifest.json",
             occurredAt: ts,
           })
         }
-        if (hasNestedLocalPath(packManifest)) {
+        if (containsNestedLocalFilesystemPath(packManifest)) {
           issues.push({
             code: "INVALID_MANIFEST",
-            message: "pack-manifest.json contains a disallowed local filesystem path.",
+            message:
+              "pack-manifest.json contains a disallowed local filesystem path.",
             canRetry: true,
             relativePath: "pack-manifest.json",
             occurredAt: ts,
           })
         }
+        issues.push(
+          ...validateContentOrigins(packManifest.contentOrigins, ts),
+        )
       } catch {
         issues.push({
           code: "INVALID_MANIFEST",
@@ -1819,51 +1953,55 @@ export class CasePackageManager {
 
     // 2. LICENSE-NOTICE.md
     const licensePath = join(packDir, "LICENSE-NOTICE.md")
-    if (!existsSync(licensePath)) {
+    const licenseRead = readRegularFileDigestSafe(licensePath)
+    if (!licenseRead.ok) {
       issues.push({
-        code: "MISSING_PACK_FILE",
-        message: "Missing required LICENSE-NOTICE.md.",
+        code: licenseRead.code,
+        message:
+          licenseRead.code === "MISSING_PACK_FILE"
+            ? "Missing required LICENSE-NOTICE.md."
+            : licenseRead.message,
         canRetry: true,
         relativePath: "LICENSE-NOTICE.md",
         occurredAt: ts,
       })
-    } else {
-      const digest = computeFileDigest(licensePath)
-      if (
-        digest.byteLength !== def.licenseNoticeByteLength ||
-        digest.sha256 !== def.licenseNoticeSha256
-      ) {
-        issues.push({
-          code: "FILE_DIGEST_MISMATCH",
-          message: "LICENSE-NOTICE.md digest does not match locked manifest.",
-          canRetry: true,
-          relativePath: "LICENSE-NOTICE.md",
-          occurredAt: ts,
-        })
-      }
+    } else if (
+      licenseRead.byteLength !== def.licenseNoticeByteLength ||
+      licenseRead.sha256 !== def.licenseNoticeSha256
+    ) {
+      issues.push({
+        code: "FILE_DIGEST_MISMATCH",
+        message: "LICENSE-NOTICE.md digest does not match locked manifest.",
+        canRetry: true,
+        relativePath: "LICENSE-NOTICE.md",
+        occurredAt: ts,
+      })
     }
 
-    // 3. initial-display-scene.json
+    // 3. initial-display-scene.json (schema, regularGrid bounds, locked parity, and digest)
     const scenePath = join(packDir, "initial-display-scene.json")
-    if (!existsSync(scenePath)) {
+    const sceneRead = readRegularFileDigestSafe(scenePath)
+    if (!sceneRead.ok) {
       issues.push({
-        code: "MISSING_PACK_FILE",
-        message: "Missing required initial-display-scene.json.",
+        code: sceneRead.code,
+        message:
+          sceneRead.code === "MISSING_PACK_FILE"
+            ? "Missing required initial-display-scene.json."
+            : sceneRead.message,
         canRetry: true,
         relativePath: "initial-display-scene.json",
         occurredAt: ts,
       })
     } else {
-      const sceneDigest = computeFileDigest(scenePath)
       const manifestFiles = (packManifest?.files ?? null) as {
         initialDisplayScene?: { byteLength?: number; sha256?: string }
         aggregateInventorySha256?: string
       } | null
       if (
         manifestFiles?.initialDisplayScene &&
-        (sceneDigest.byteLength !==
+        (sceneRead.byteLength !==
           manifestFiles.initialDisplayScene.byteLength ||
-          sceneDigest.sha256 !== manifestFiles.initialDisplayScene.sha256)
+          sceneRead.sha256 !== manifestFiles.initialDisplayScene.sha256)
       ) {
         issues.push({
           code: "FILE_DIGEST_MISMATCH",
@@ -1874,7 +2012,7 @@ export class CasePackageManager {
         })
       }
       try {
-        const parsedScene = JSON.parse(readFileSync(scenePath, "utf8"))
+        const parsedScene = JSON.parse(sceneRead.buffer.toString("utf8"))
         const sceneValid =
           CasePackageInitialDisplaySceneSchema.safeParse(parsedScene)
         if (!sceneValid.success) {
@@ -1885,6 +2023,38 @@ export class CasePackageManager {
             relativePath: "initial-display-scene.json",
             occurredAt: ts,
           })
+        } else {
+          // Validate crosshairVoxel bounds against regularGrid.dimensionsXYZ
+          const dims =
+            def.regularGridDimensionsXYZ ??
+            extractDimensionsXYZ(packManifest?.regularGrid)
+          if (dims) {
+            for (let axis = 0; axis < 3; axis += 1) {
+              if (sceneValid.data.crosshairVoxel[axis]! >= dims[axis]!) {
+                issues.push({
+                  code: "INVALID_INITIAL_SCENE",
+                  message: `initial-display-scene.json crosshairVoxel[${axis}] exceeds grid bounds (${dims[axis]}).`,
+                  canRetry: true,
+                  relativePath: "initial-display-scene.json",
+                  occurredAt: ts,
+                })
+              }
+            }
+          }
+          // Verify exact parity with locked definition initialDisplayScene
+          if (
+            canonicalJson(sceneValid.data) !==
+            def.initialDisplaySceneCanonicalJson
+          ) {
+            issues.push({
+              code: "FILE_DIGEST_MISMATCH",
+              message:
+                "initial-display-scene.json does not match locked case display preset.",
+              canRetry: true,
+              relativePath: "initial-display-scene.json",
+              occurredAt: ts,
+            })
+          }
         }
       } catch {
         issues.push({
@@ -1902,12 +2072,8 @@ export class CasePackageManager {
     const segCheck = this.verifySeriesFilesInDir(packDir, def, "seg")
     issues.push(...ctCheck.issues, ...segCheck.issues)
 
-    // 5. Aggregate inventory SHA-256 computed from actual on-disk file digests
-    if (
-      def.aggregateInventorySha256 &&
-      ctCheck.ok &&
-      segCheck.ok
-    ) {
+    // 5. Aggregate inventory SHA-256 computed from actual on-disk verified file digests
+    if (def.aggregateInventorySha256 && ctCheck.ok && segCheck.ok) {
       const actualAgg = computeAggregateInventorySha256([
         ...ctCheck.actualEntries,
         ...segCheck.actualEntries,
@@ -1959,8 +2125,17 @@ export class CasePackageManager {
 
   private buildSummary(
     def: ResolvedCasePackageDefinition,
+    overrides?: {
+      state?: PersistedPackageVersionState
+      lastKnownGoodVersion?: string | null
+    },
   ): CasePackageSummary {
-    const state = this.states.get(def.key) ?? this.makeDefaultState(def)
+    const state =
+      overrides?.state ?? this.states.get(def.key) ?? this.makeDefaultState(def)
+    const lastKnownGoodVersion =
+      overrides?.lastKnownGoodVersion !== undefined
+        ? overrides.lastKnownGoodVersion
+        : (this.lastKnownGoodByCaseId.get(def.caseId) ?? null)
     return CasePackageSummarySchema.parse({
       schemaVersion: SCHEMA_VERSION,
       caseId: def.caseId,
@@ -1980,8 +2155,7 @@ export class CasePackageManager {
       counts: def.counts,
       referenceMetrics: [...def.referenceMetrics],
       cacheStatus: state.cacheStatus,
-      lastKnownGoodVersion:
-        this.lastKnownGoodByCaseId.get(def.caseId) ?? null,
+      lastKnownGoodVersion,
       progress: buildProgress(def, state),
       lastError: state.lastError,
       associatedProjectCount: this.countAssociatedProjects(
@@ -1991,12 +2165,73 @@ export class CasePackageManager {
     })
   }
 
-  private buildDetail(def: ResolvedCasePackageDefinition): CasePackageDetail {
+  private buildDetail(
+    def: ResolvedCasePackageDefinition,
+    overrides?: {
+      state?: PersistedPackageVersionState
+      lastKnownGoodVersion?: string | null
+      publishedAvailable?: boolean
+    },
+  ): CasePackageDetail {
     return CasePackageDetailSchema.parse({
-      ...this.buildSummary(def),
+      ...this.buildSummary(def, overrides),
       initialDisplayScene: def.initialDisplayScene,
       licenseNoticeText: def.licenseNoticeText,
-      publishedAvailable: this.isPublishedAvailable(def),
+      publishedAvailable:
+        overrides?.publishedAvailable ?? this.isPublishedAvailable(def),
+    })
+  }
+
+  private buildReadOnlyCorruptDetail(
+    def: ResolvedCasePackageDefinition,
+    baseState: PersistedPackageVersionState,
+    issues: readonly CasePackageError[],
+    sourceKindOverride?: CasePackageSourceKind,
+  ): CasePackageDetail {
+    const snapshot: PersistedPackageVersionState = {
+      ...baseState,
+      sourceKind: sourceKindOverride ?? baseState.sourceKind,
+      series: {
+        ct: { ...baseState.series.ct },
+        seg: { ...baseState.series.seg },
+      },
+    }
+    const ts = this.nowIso()
+    const primaryError: CasePackageError = issues[0] ?? {
+      code: "FILE_DIGEST_MISMATCH",
+      message: "Cached case package failed integrity verification.",
+      canRetry: true,
+      occurredAt: ts,
+    }
+    snapshot.cacheStatus = "corrupt"
+    snapshot.lastError = {
+      ...primaryError,
+      canRetry: true,
+      occurredAt: primaryError.occurredAt ?? ts,
+    }
+    snapshot.updatedAt = ts
+    snapshot.series.ct = {
+      ...makeInitialSeriesProgress(def, "ct", false, null),
+      status: issues.some((i) => i.relativePath?.startsWith("ct/"))
+        ? "corrupt"
+        : "pending",
+      error: issues.find((i) => i.relativePath?.startsWith("ct/")) ?? null,
+    }
+    snapshot.series.seg = {
+      ...makeInitialSeriesProgress(def, "seg", false, null),
+      status: issues.some((i) => i.relativePath?.startsWith("seg/"))
+        ? "corrupt"
+        : "pending",
+      error: issues.find((i) => i.relativePath?.startsWith("seg/")) ?? null,
+    }
+    const lastKnownGoodVersion = this.computeIntactLastKnownGoodForCase(
+      def.caseId,
+      def.caseVersion,
+    )
+    return this.buildDetail(def, {
+      state: snapshot,
+      lastKnownGoodVersion,
+      publishedAvailable: false,
     })
   }
 
@@ -2053,22 +2288,26 @@ export class CasePackageManager {
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
-
     if (def.isSynthetic) {
       return this.buildActionResult("prepare", false, def)
     }
 
-    const state = this.states.get(def.key)!
-    if (state.cacheStatus === "ready" && this.isPublishedAvailable(def)) {
-      return this.buildActionResult("prepare", false, def)
-    }
+    const { task, accepted } = await this.runSerialized(def.key, async () => {
+      const state = this.states.get(def.key)!
+      if (state.cacheStatus === "ready" && this.isPublishedAvailable(def)) {
+        return { task: null as ActiveTask | null, accepted: false }
+      }
+      const started = await this.startOrJoinDownloadLocked(def, {
+        clean: false,
+      })
+      return { task: started, accepted: true }
+    })
 
-    const task = this.startOrJoinDownload(def, { clean: false })
-    if (options?.wait) {
+    if (options?.wait && task) {
       await task.promise
     }
 
-    return this.buildActionResult("prepare", true, def)
+    return this.buildActionResult("prepare", accepted, def)
   }
 
   async pause(
@@ -2077,27 +2316,35 @@ export class CasePackageManager {
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
-
     if (def.isSynthetic) {
       return this.buildActionResult("pause", false, def)
     }
 
-    const active = this.activeTasks.get(def.key)
-    if (active) {
-      active.controller.abort()
-      await active.promise
-      return this.buildActionResult("pause", true, def)
-    }
+    return this.runSerialized(def.key, async () => {
+      const active = this.activeTasks.get(def.key)
+      if (active) {
+        active.controller.abort()
+        await active.promise
+        return this.buildActionResult("pause", true, def)
+      }
 
-    const state = this.states.get(def.key)!
-    if (state.cacheStatus === "downloading" || state.cacheStatus === "verifying") {
-      state.cacheStatus = "paused"
-      state.updatedAt = this.nowIso()
-      this.persistState()
-      return this.buildActionResult("pause", true, def)
-    }
+      const state = this.states.get(def.key)!
+      if (
+        state.cacheStatus === "downloading" ||
+        state.cacheStatus === "verifying"
+      ) {
+        state.cacheStatus = "paused"
+        state.updatedAt = this.nowIso()
+        await this.persistState()
+        return this.buildActionResult("pause", true, def)
+      }
 
-    return this.buildActionResult("pause", state.cacheStatus === "paused", def)
+      return this.buildActionResult(
+        "pause",
+        state.cacheStatus === "paused",
+        def,
+      )
+    })
   }
 
   async retry(
@@ -2107,22 +2354,25 @@ export class CasePackageManager {
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
-
     if (def.isSynthetic) {
       return this.buildActionResult("retry", false, def)
     }
 
     const clean = Boolean(options?.clean)
-    if (clean) {
-      const active = this.activeTasks.get(def.key)
-      if (active) {
-        active.controller.abort()
-        await active.promise
+    const task = await this.runSerialized(def.key, async () => {
+      if (clean) {
+        const active = this.activeTasks.get(def.key)
+        if (active) {
+          active.controller.abort()
+          await active.promise
+        }
+        await this.runPublishCritical(def.key, async () => {
+          await this.cleanBrokenArtifacts(def)
+        })
       }
-      this.cleanBrokenArtifacts(def)
-    }
+      return this.startOrJoinDownloadLocked(def, { clean })
+    })
 
-    const task = this.startOrJoinDownload(def, { clean })
     if (options?.wait) {
       await task.promise
     }
@@ -2133,50 +2383,115 @@ export class CasePackageManager {
   async verify(
     caseId: string,
     caseVersion: string,
+    options?: { allowQuarantine?: boolean },
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
-
     if (def.isSynthetic) {
       return this.buildActionResult("verify", true, def, [])
     }
 
-    const state = this.states.get(def.key)!
-    const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
+    const allowQuarantine = options?.allowQuarantine ?? true
 
-    if (existsSync(publishedDir)) {
-      const result = this.verifyPackDirectory(publishedDir, def)
-      if (result.ok) {
-        this.markReadyState(state, def, state.sourceKind, this.nowIso())
-        this.persistState()
+    return this.runSerialized(def.key, async () =>
+      this.runPublishCritical(def.key, async () => {
+        const state = this.states.get(def.key)!
+        const active = this.activeTasks.get(def.key)
+        const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
+
+        if (existsSync(publishedDir)) {
+          const result = this.verifyPackDirectory(publishedDir, def)
+          if (result.ok) {
+            if (allowQuarantine) {
+              this.markReadyState(state, def, state.sourceKind, this.nowIso())
+              await this.persistState()
+            }
+            return this.buildActionResult("verify", true, def, [])
+          }
+
+          if (!allowQuarantine) {
+            return this.buildActionResult(
+              "verify",
+              true,
+              def,
+              result.issues,
+              this.buildReadOnlyCorruptDetail(def, state, result.issues),
+            )
+          }
+
+          await this.quarantinePublishedDir(def.caseId, def.caseVersion)
+          this.applyCorruptionState(state, def, result.issues)
+          await this.persistState()
+          return this.buildActionResult("verify", true, def, result.issues)
+        }
+
+        const bundledCandidate =
+          this.verifiedBundledDirs.get(def.key) ??
+          this.resolveBundledPackCandidateDir(def)
+        if (bundledCandidate && existsSync(bundledCandidate)) {
+          const result = this.verifyPackDirectory(bundledCandidate, def)
+          if (result.ok) {
+            if (allowQuarantine) {
+              this.markReadyState(
+                state,
+                def,
+                "bundled-offline-pack",
+                this.nowIso(),
+              )
+              this.verifiedBundledDirs.set(def.key, bundledCandidate)
+            }
+            return this.buildActionResult("verify", true, def, [])
+          }
+
+          if (!allowQuarantine) {
+            return this.buildActionResult(
+              "verify",
+              true,
+              def,
+              result.issues,
+              this.buildReadOnlyCorruptDetail(
+                def,
+                state,
+                result.issues,
+                "bundled-offline-pack",
+              ),
+            )
+          }
+
+          this.verifiedBundledDirs.delete(def.key)
+          state.sourceKind = "bundled-offline-pack"
+          this.applyCorruptionState(state, def, result.issues)
+          await this.persistState()
+          return this.buildActionResult("verify", true, def, result.issues)
+        }
+
+        // Neither publishedDir nor bundledCandidate exists on disk.
+        // If state previously claimed "ready" and no download is active, surface MISSING_PACK_FILE!
+        if (state.cacheStatus === "ready" && !active) {
+          const missingIssue: CasePackageError = {
+            code: "MISSING_PACK_FILE",
+            message: "Published case package directory is missing from cache.",
+            canRetry: true,
+            occurredAt: this.nowIso(),
+          }
+          if (!allowQuarantine) {
+            return this.buildActionResult(
+              "verify",
+              true,
+              def,
+              [missingIssue],
+              this.buildReadOnlyCorruptDetail(def, state, [missingIssue]),
+            )
+          }
+          this.verifiedBundledDirs.delete(def.key)
+          this.applyCorruptionState(state, def, [missingIssue])
+          await this.persistState()
+          return this.buildActionResult("verify", true, def, [missingIssue])
+        }
+
         return this.buildActionResult("verify", true, def, [])
-      }
-
-      this.quarantinePublishedDir(def.caseId, def.caseVersion)
-      this.applyCorruptionState(state, def, result.issues)
-      this.persistState()
-      return this.buildActionResult("verify", true, def, result.issues)
-    }
-
-    const bundledCandidate =
-      this.verifiedBundledDirs.get(def.key) ??
-      this.resolveBundledPackCandidateDir(def)
-    if (bundledCandidate && existsSync(bundledCandidate)) {
-      const result = this.verifyPackDirectory(bundledCandidate, def)
-      if (result.ok) {
-        this.markReadyState(state, def, "bundled-offline-pack", this.nowIso())
-        this.verifiedBundledDirs.set(def.key, bundledCandidate)
-        return this.buildActionResult("verify", true, def, [])
-      }
-
-      this.verifiedBundledDirs.delete(def.key)
-      state.sourceKind = "bundled-offline-pack"
-      this.applyCorruptionState(state, def, result.issues)
-      this.persistState()
-      return this.buildActionResult("verify", true, def, result.issues)
-    }
-
-    return this.buildActionResult("verify", true, def, [])
+      }),
+    )
   }
 
   async close(): Promise<void> {
@@ -2189,29 +2504,25 @@ export class CasePackageManager {
     await Promise.allSettled(pending)
   }
 
-  private cleanBrokenArtifacts(def: ResolvedCasePackageDefinition): void {
+  private async cleanBrokenArtifacts(
+    def: ResolvedCasePackageDefinition,
+  ): Promise<void> {
     const state = this.states.get(def.key)!
-    const prefix = `${def.caseVersion}-`
 
-    const stagingCaseDir = this.stagingCaseDirFor(def.caseId)
-    if (existsSync(stagingCaseDir)) {
-      for (const entry of readdirSync(stagingCaseDir)) {
-        if (entry.startsWith(prefix)) {
-          rmSync(join(stagingCaseDir, entry), { recursive: true, force: true })
-        }
-      }
+    const stagingVersionDir = this.stagingVersionDirFor(
+      def.caseId,
+      def.caseVersion,
+    )
+    if (existsSync(stagingVersionDir)) {
+      rmSync(stagingVersionDir, { recursive: true, force: true })
     }
 
-    const quarantineCaseDir = this.quarantineCaseDirFor(def.caseId)
-    if (existsSync(quarantineCaseDir)) {
-      for (const entry of readdirSync(quarantineCaseDir)) {
-        if (entry.startsWith(prefix)) {
-          rmSync(join(quarantineCaseDir, entry), {
-            recursive: true,
-            force: true,
-          })
-        }
-      }
+    const quarantineVersionDir = this.quarantineVersionDirFor(
+      def.caseId,
+      def.caseVersion,
+    )
+    if (existsSync(quarantineVersionDir)) {
+      rmSync(quarantineVersionDir, { recursive: true, force: true })
     }
 
     const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
@@ -2219,80 +2530,101 @@ export class CasePackageManager {
       rmSync(publishedDir, { recursive: true, force: true })
     }
 
+    this.verifiedBundledDirs.delete(def.key)
     state.stagingAttemptDirName = null
     state.lastError = null
     state.cacheStatus = "not_cached"
     state.series.ct = makeInitialSeriesProgress(def, "ct", false, null)
     state.series.seg = makeInitialSeriesProgress(def, "seg", false, null)
     state.updatedAt = this.nowIso()
-    this.persistState()
+    this.reconcileLastKnownGoodForCase(def.caseId)
+    await this.persistState()
   }
 
-  private startOrJoinDownload(
+  private async startOrJoinDownloadLocked(
     def: ResolvedCasePackageDefinition,
     options: { clean: boolean },
-  ): ActiveTask {
+  ): Promise<ActiveTask> {
     const existing = this.activeTasks.get(def.key)
-    if (existing) return existing
+    if (existing) {
+      if (!existing.controller.signal.aborted) {
+        return existing
+      }
+      // Never join an already-aborted task; wait for it to finish unwinding first
+      await existing.promise
+    }
 
     const state = this.states.get(def.key)!
     state.cacheStatus = "downloading"
     state.sourceKind = "remote-tcia-nbia"
     state.lastError = null
     state.updatedAt = this.nowIso()
-    this.persistState()
+    await this.persistState()
 
     const controller = new AbortController()
-    const promise = this.runDownloadPipeline(def, controller.signal, options).finally(
-      () => {
-        if (this.activeTasks.get(def.key)?.controller === controller) {
-          this.activeTasks.delete(def.key)
-        }
-      },
-    )
+    const promise = this.runDownloadPipeline(
+      def,
+      controller,
+      options,
+    ).finally(() => {
+      if (this.activeTasks.get(def.key)?.controller === controller) {
+        this.activeTasks.delete(def.key)
+      }
+    })
 
     const task: ActiveTask = { controller, promise }
     this.activeTasks.set(def.key, task)
     return task
   }
 
-  private ensureStagingDir(
+  private async ensureStagingDir(
     def: ResolvedCasePackageDefinition,
     state: PersistedPackageVersionState,
     clean: boolean,
-  ): string {
+  ): Promise<string> {
     if (!clean) {
       const existing = this.resolveExistingStagingDir(def, state)
       if (existing) return existing
     }
-    const attemptName = `${def.caseVersion}-${Date.now()}-${randomBytes(4).toString("hex")}`
-    const stagingDir = join(this.stagingCaseDirFor(def.caseId), attemptName)
+    const attemptName = `${Date.now()}-${randomBytes(4).toString("hex")}`
+    const stagingDir = join(
+      this.stagingVersionDirFor(def.caseId, def.caseVersion),
+      attemptName,
+    )
     mkdirSync(stagingDir, { recursive: true })
     state.stagingAttemptDirName = attemptName
     state.updatedAt = this.nowIso()
-    this.persistState()
+    await this.persistState()
     return stagingDir
+  }
+
+  private isCurrentTask(
+    key: string,
+    controller: AbortController,
+  ): boolean {
+    const active = this.activeTasks.get(key)
+    return !active || active.controller === controller
   }
 
   private async runDownloadPipeline(
     def: ResolvedCasePackageDefinition,
-    signal: AbortSignal,
+    controller: AbortController,
     options: { clean: boolean },
   ): Promise<void> {
+    const signal = controller.signal
     const state = this.states.get(def.key)!
     let activeSeriesKey: CaseSeriesKey | null = null
 
     try {
-      const stagingDir = this.ensureStagingDir(def, state, options.clean)
+      const stagingDir = await this.ensureStagingDir(def, state, options.clean)
 
       for (const seriesKey of ["ct", "seg"] as const) {
         activeSeriesKey = seriesKey
         if (signal.aborted || this.closed) {
-          this.markPaused(def, state)
+          await this.markPaused(def, state, controller)
           return
         }
 
-        // Reuse already-verified series checkpoint (even after restart!)
         if (!options.clean) {
           const checkpoint = this.verifySeriesCheckpoint(
             stagingDir,
@@ -2307,12 +2639,11 @@ export class CasePackageManager {
               checkpoint.verifiedAt,
             )
             state.updatedAt = this.nowIso()
-            this.persistState()
+            await this.persistState()
             continue
           }
         }
 
-        // Clean any partial files from previous aborted attempt for this series
         rmSync(join(stagingDir, seriesKey), { recursive: true, force: true })
         rmSync(join(stagingDir, `${seriesKey}.verified.json`), { force: true })
 
@@ -2321,7 +2652,7 @@ export class CasePackageManager {
           status: "downloading",
         }
         state.updatedAt = this.nowIso()
-        this.persistState()
+        await this.persistState()
 
         const seriesUid =
           seriesKey === "ct"
@@ -2338,15 +2669,32 @@ export class CasePackageManager {
         )
 
         if (signal.aborted || this.closed) {
-          this.markPaused(def, state)
+          await this.markPaused(def, state, controller)
           return
         }
 
         state.series[seriesKey].status = "verifying"
         state.updatedAt = this.nowIso()
-        this.extractSeriesZipSafely(zipBuf, stagingDir, def, seriesKey)
 
-        const verifyRes = this.verifySeriesFilesInDir(stagingDir, def, seriesKey)
+        // Two-phase validated extraction: zero disk writes if archive fails validation
+        const validatedFiles = extractAndValidateSeriesZip({
+          zipBuf,
+          stagingRoot: stagingDir,
+          seriesKey,
+          expectedEntries: seriesKey === "ct" ? def.ctFiles : def.segFiles,
+        })
+        for (const file of validatedFiles) {
+          await writeFileAtomic(
+            join(stagingDir, file.targetRelativePath),
+            file.data,
+          )
+        }
+
+        const verifyRes = this.verifySeriesFilesInDir(
+          stagingDir,
+          def,
+          seriesKey,
+        )
         if (!verifyRes.ok || !verifyRes.seriesSha256) {
           const firstIssue = verifyRes.issues[0]
           throw new CasePackageFailure(
@@ -2376,7 +2724,7 @@ export class CasePackageManager {
           totalBytes: verifyRes.verifiedBytes,
           seriesSha256: verifyRes.seriesSha256,
         }
-        writeFileAtomic(
+        await writeFileAtomic(
           join(stagingDir, `${seriesKey}.verified.json`),
           `${JSON.stringify(checkpointPayload, null, 2)}\n`,
         )
@@ -2388,28 +2736,31 @@ export class CasePackageManager {
           verifiedAt,
         )
         state.updatedAt = verifiedAt
-        this.persistState()
+        await this.persistState()
       }
 
       activeSeriesKey = null
       if (signal.aborted || this.closed) {
-        this.markPaused(def, state)
+        await this.markPaused(def, state, controller)
         return
       }
 
-      // Assemble pack metadata files atomically in staging
+      // Finalize metadata, delete transient checkpoints BEFORE verification & atomic publish swap
       state.cacheStatus = "verifying"
       state.updatedAt = this.nowIso()
-      this.persistState()
+      await this.persistState()
 
       const licenseBuf = Buffer.from(def.licenseNoticeText, "utf8")
-      writeFileAtomic(join(stagingDir, "LICENSE-NOTICE.md"), licenseBuf)
+      await writeFileAtomic(join(stagingDir, "LICENSE-NOTICE.md"), licenseBuf)
 
       const sceneBuf = Buffer.from(
         `${JSON.stringify(def.initialDisplayScene, null, 2)}\n`,
         "utf8",
       )
-      writeFileAtomic(join(stagingDir, "initial-display-scene.json"), sceneBuf)
+      await writeFileAtomic(
+        join(stagingDir, "initial-display-scene.json"),
+        sceneBuf,
+      )
 
       const packManifest = {
         ...def.rawLockedManifestMeta,
@@ -2441,17 +2792,22 @@ export class CasePackageManager {
           seg: def.segFiles,
         },
       }
-      writeFileAtomic(
+      await writeFileAtomic(
         join(stagingDir, "pack-manifest.json"),
         `${JSON.stringify(packManifest, null, 2)}\n`,
       )
+
+      // Remove transient series checkpoint files BEFORE full verification & atomic publish
+      rmSync(join(stagingDir, "ct.verified.json"), { force: true })
+      rmSync(join(stagingDir, "seg.verified.json"), { force: true })
 
       const fullVerify = this.verifyPackDirectory(stagingDir, def)
       if (!fullVerify.ok) {
         const firstIssue = fullVerify.issues[0]
         throw new CasePackageFailure(
           firstIssue?.code ?? "FILE_DIGEST_MISMATCH",
-          firstIssue?.message ?? "Staged case package failed final verification.",
+          firstIssue?.message ??
+            "Staged case package failed final verification.",
           {
             canRetry: true,
             relativePath: firstIssue?.relativePath ?? undefined,
@@ -2460,49 +2816,86 @@ export class CasePackageManager {
         )
       }
 
-      // Atomic publish: rename staging/<caseId>/<version>-<attempt> -> published/<caseId>/<version>
-      const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
-      mkdirSync(dirname(publishedDir), { recursive: true })
-      if (existsSync(publishedDir)) {
-        rmSync(publishedDir, { recursive: true, force: true })
-      }
-      renameSyncWithRetry(stagingDir, publishedDir)
+      // Atomic publish swap serialized against verify()
+      await this.runPublishCritical(def.key, async () => {
+        if (signal.aborted || this.closed) {
+          await this.markPaused(def, state, controller)
+          return
+        }
 
-      // Remove transient series checkpoint files from published pack
-      rmSync(join(publishedDir, "ct.verified.json"), { force: true })
-      rmSync(join(publishedDir, "seg.verified.json"), { force: true })
+        const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
+        mkdirSync(dirname(publishedDir), { recursive: true })
 
-      const publishedAt = this.nowIso()
-      state.cacheStatus = "ready"
-      state.sourceKind = "remote-tcia-nbia"
-      state.stagingAttemptDirName = null
-      state.lastError = null
-      state.updatedAt = publishedAt
-      this.lastKnownGoodByCaseId.set(def.caseId, def.caseVersion)
-      this.persistState()
+        let backupDir: string | null = null
+        if (existsSync(publishedDir)) {
+          backupDir = join(
+            dirname(publishedDir),
+            `.${def.caseVersion}.bak-${Date.now()}-${randomBytes(4).toString("hex")}`,
+          )
+          await renameWithRetry(publishedDir, backupDir)
+        }
+
+        try {
+          await renameWithRetry(stagingDir, publishedDir)
+        } catch (renameErr) {
+          if (backupDir && existsSync(backupDir) && !existsSync(publishedDir)) {
+            try {
+              await renameWithRetry(backupDir, publishedDir)
+            } catch {
+              // best-effort rollback
+            }
+          }
+          throw renameErr
+        }
+
+        if (backupDir && existsSync(backupDir)) {
+          rmSync(backupDir, { recursive: true, force: true })
+        }
+
+        const publishedAt = this.nowIso()
+        state.stagingAttemptDirName = null
+        this.markReadyState(state, def, "remote-tcia-nbia", publishedAt)
+        await this.persistState()
+      })
     } catch (err) {
+      if (!this.isCurrentTask(def.key, controller)) {
+        return
+      }
       if (
         signal.aborted ||
         this.closed ||
         (err instanceof Error && err.name === "AbortError")
       ) {
-        this.markPaused(def, state)
+        await this.markPaused(def, state, controller)
         return
       }
 
       const ts = this.nowIso()
       let errorRecord: CasePackageError
       let statusKind: "failed" | "corrupt" = "failed"
-      if (err instanceof CasePackageFailure) {
+      const fsCode = (err as NodeJS.ErrnoException)?.code
+
+      if (
+        err instanceof CasePackageFailure ||
+        err instanceof CasePackageArchiveError
+      ) {
         statusKind = err.statusKind
+        const safeRel = toSafeRelativePath(err.relativePath)
         errorRecord = {
           code: err.code,
           message: sanitizePublicMessage(
             err.message,
-            `Case package download failed (${err.code}).`,
+            `Case package operation failed (${err.code}).`,
           ),
           canRetry: err.canRetry,
-          ...(err.relativePath ? { relativePath: err.relativePath } : {}),
+          ...(safeRel ? { relativePath: safeRel } : {}),
+          occurredAt: ts,
+        }
+      } else if (typeof fsCode === "string" && STORAGE_FS_ERROR_CODES.has(fsCode)) {
+        errorRecord = {
+          code: "STORAGE_IO_ERROR",
+          message: `Local cache storage I/O error (${fsCode}).`,
+          canRetry: true,
           occurredAt: ts,
         }
       } else {
@@ -2518,7 +2911,10 @@ export class CasePackageManager {
         }
       }
 
-      if (activeSeriesKey && state.series[activeSeriesKey].status !== "verified") {
+      if (
+        activeSeriesKey &&
+        state.series[activeSeriesKey].status !== "verified"
+      ) {
         state.series[activeSeriesKey] = {
           ...makeInitialSeriesProgress(def, activeSeriesKey, false, null),
           status: statusKind === "corrupt" ? "corrupt" : "failed",
@@ -2528,14 +2924,16 @@ export class CasePackageManager {
       state.cacheStatus = statusKind
       state.lastError = errorRecord
       state.updatedAt = ts
-      this.persistState()
+      await this.persistState()
     }
   }
 
-  private markPaused(
+  private async markPaused(
     def: ResolvedCasePackageDefinition,
     state: PersistedPackageVersionState,
-  ): void {
+    controller: AbortController,
+  ): Promise<void> {
+    if (!this.isCurrentTask(def.key, controller)) return
     const ts = this.nowIso()
     for (const seriesKey of ["ct", "seg"] as const) {
       if (state.series[seriesKey].status !== "verified") {
@@ -2550,7 +2948,7 @@ export class CasePackageManager {
     state.cacheStatus = "paused"
     state.lastError = null
     state.updatedAt = ts
-    this.persistState()
+    await this.persistState()
   }
 
   private async streamDownloadZip(
@@ -2560,179 +2958,124 @@ export class CasePackageManager {
     state: PersistedPackageVersionState,
     seriesKey: CaseSeriesKey,
   ): Promise<Buffer> {
-    const response = await this.fetchImpl(url, {
-      method: "GET",
-      headers: {
-        "User-Agent": "medical-spatial-case-package-manager/1.0",
-      },
-      signal,
-    })
-
-    if (!response.ok) {
-      throw new CasePackageFailure(
-        "NETWORK_ERROR",
-        `Remote case source returned HTTP ${response.status} for ${seriesKey} series.`,
-        { canRetry: true },
-      )
+    const timeoutController = new AbortController()
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+    const resetReadTimeout = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      timeoutTimer = setTimeout(() => {
+        timeoutController.abort()
+      }, this.downloadTimeoutMs)
     }
 
-    const expectedBytes =
-      seriesKey === "ct" ? def.counts.ctBytes : def.counts.segBytes
-    const maxZipBytes = Math.max(expectedBytes * 2 + 16 * 1024 * 1024, 256 * 1024 * 1024)
+    const combinedSignal = AbortSignal.any([signal, timeoutController.signal])
+    resetReadTimeout()
 
-    if (!response.body) {
-      const arrayBuf = await response.arrayBuffer()
-      if (arrayBuf.byteLength > maxZipBytes) {
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          "User-Agent": "medical-spatial-case-package-manager/1.0",
+        },
+        signal: combinedSignal,
+      })
+
+      if (!response.ok) {
         throw new CasePackageFailure(
-          "INVALID_ARCHIVE",
-          "Downloaded ZIP payload exceeds maximum allowed size.",
+          "NETWORK_ERROR",
+          `Remote case source returned HTTP ${response.status} for ${seriesKey} series.`,
+          { canRetry: true },
         )
       }
-      const buf = Buffer.from(arrayBuf)
-      state.series[seriesKey].downloadedBytes = Math.min(
-        expectedBytes,
-        buf.byteLength,
-      )
-      return buf
-    }
 
-    const reader = response.body.getReader()
-    const chunks: Uint8Array[] = []
-    let receivedBytes = 0
-    try {
-      while (true) {
-        if (signal.aborted || this.closed) {
-          await reader.cancel().catch(() => {})
-          const abortErr = new Error("Download aborted")
-          abortErr.name = "AbortError"
-          throw abortErr
+      const expectedBytes =
+        seriesKey === "ct" ? def.counts.ctBytes : def.counts.segBytes
+      const maxZipBytes = Math.max(
+        expectedBytes * 2 + 16 * 1024 * 1024,
+        256 * 1024 * 1024,
+      )
+
+      const contentLengthHeader = response.headers.get("content-length")
+      if (contentLengthHeader !== null) {
+        const declaredLength = Number(contentLengthHeader)
+        if (Number.isFinite(declaredLength) && declaredLength > maxZipBytes) {
+          await response.body?.cancel().catch(() => {})
+          throw new CasePackageFailure(
+            "INVALID_ARCHIVE",
+            "Remote archive Content-Length exceeds maximum allowed size.",
+          )
         }
-        const { done, value } = await reader.read()
-        if (done) break
-        if (!value || value.byteLength === 0) continue
-        receivedBytes += value.byteLength
-        if (receivedBytes > maxZipBytes) {
-          await reader.cancel().catch(() => {})
+      }
+
+      if (!response.body) {
+        const arrayBuf = await response.arrayBuffer()
+        if (arrayBuf.byteLength > maxZipBytes) {
           throw new CasePackageFailure(
             "INVALID_ARCHIVE",
             "Downloaded ZIP payload exceeds maximum allowed size.",
           )
         }
-        chunks.push(value)
+        const buf = Buffer.from(arrayBuf)
         state.series[seriesKey].downloadedBytes = Math.min(
           expectedBytes,
-          receivedBytes,
+          buf.byteLength,
         )
-        state.updatedAt = this.nowIso()
+        return buf
       }
+
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let receivedBytes = 0
+      try {
+        while (true) {
+          if (signal.aborted || this.closed) {
+            await reader.cancel().catch(() => {})
+            const abortErr = new Error("Download aborted")
+            abortErr.name = "AbortError"
+            throw abortErr
+          }
+          if (timeoutController.signal.aborted) {
+            await reader.cancel().catch(() => {})
+            throw new CasePackageFailure(
+              "NETWORK_ERROR",
+              `Timed out while downloading ${seriesKey} series from remote source.`,
+              { canRetry: true },
+            )
+          }
+          resetReadTimeout()
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value || value.byteLength === 0) continue
+          receivedBytes += value.byteLength
+          if (receivedBytes > maxZipBytes) {
+            await reader.cancel().catch(() => {})
+            throw new CasePackageFailure(
+              "INVALID_ARCHIVE",
+              "Downloaded ZIP payload exceeds maximum allowed size.",
+            )
+          }
+          chunks.push(value)
+          state.series[seriesKey].downloadedBytes = Math.min(
+            expectedBytes,
+            receivedBytes,
+          )
+          state.updatedAt = this.nowIso()
+        }
+      } finally {
+        reader.releaseLock()
+      }
+
+      return Buffer.concat(chunks)
+    } catch (err) {
+      if (timeoutController.signal.aborted && !signal.aborted && !this.closed) {
+        throw new CasePackageFailure(
+          "NETWORK_ERROR",
+          `Timed out while downloading ${seriesKey} series from remote source.`,
+          { canRetry: true },
+        )
+      }
+      throw err
     } finally {
-      reader.releaseLock()
-    }
-
-    return Buffer.concat(chunks)
-  }
-
-  private extractSeriesZipSafely(
-    zipBuf: Buffer,
-    stagingDir: string,
-    def: ResolvedCasePackageDefinition,
-    seriesKey: CaseSeriesKey,
-  ): void {
-    const expectedEntries = seriesKey === "ct" ? def.ctFiles : def.segFiles
-    const expectedBytes = expectedEntries.reduce(
-      (acc, e) => acc + e.byteLength,
-      0,
-    )
-    const maxUncompressed = Math.max(
-      expectedBytes * 2 + 16 * 1024 * 1024,
-      256 * 1024 * 1024,
-    )
-    const entries = parseZipEntries(zipBuf, maxUncompressed)
-
-    const stagingRoot = resolve(stagingDir)
-    const expectedBySop = new Map<string, string>()
-    const expectedBySha = new Map<string, CasePackageFileEntry>()
-    for (const entry of expectedEntries) {
-      expectedBySop.set(
-        entry.sopInstanceUID,
-        normalizeRelativePath(entry.relativePath),
-      )
-      expectedBySha.set(entry.sha256, entry)
-    }
-
-    for (const entry of entries) {
-      // Strictly reject path traversal on EVERY archive entry before any extraction
-      if (!isSafeRelativePath(entry.name)) {
-        throw new CasePackageFailure(
-          "PATH_TRAVERSAL_REJECTED",
-          "Archive entry contains an unsafe path traversal or absolute path.",
-          { canRetry: true },
-        )
-      }
-      const checkedEntryPath = resolve(
-        stagingRoot,
-        normalizeRelativePath(entry.name),
-      )
-      const relFromRoot = relative(stagingRoot, checkedEntryPath)
-      if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
-        throw new CasePackageFailure(
-          "PATH_TRAVERSAL_REJECTED",
-          "Archive entry resolves outside staging root directory.",
-          { canRetry: true },
-        )
-      }
-
-      if (entry.isDir || !entry.name.toLowerCase().endsWith(".dcm")) {
-        continue
-      }
-
-      // Resolve DICOM SOPInstanceUID: Part 10 header -> filename stem -> SHA-256 lookup
-      let sopUid = extractDicomSopInstanceUid(entry.data)
-      if (!sopUid) {
-        const stem = basename(entry.name).replace(/\.dcm$/i, "")
-        if (DICOM_UID_RE.test(stem)) {
-          sopUid = stem
-        }
-      }
-      if (!sopUid) {
-        const matched = expectedBySha.get(sha256Buffer(entry.data))
-        if (matched) {
-          sopUid = matched.sopInstanceUID
-        }
-      }
-
-      if (!sopUid || !DICOM_UID_RE.test(sopUid)) {
-        throw new CasePackageFailure(
-          "PATH_TRAVERSAL_REJECTED",
-          "Extracted DICOM entry lacks a valid numeric dotted SOPInstanceUID.",
-          { canRetry: true },
-        )
-      }
-
-      const targetRel =
-        expectedBySop.get(sopUid) ?? `${seriesKey}/${sopUid}.dcm`
-      if (
-        !isSafeRelativePath(targetRel) ||
-        !targetRel.startsWith(`${seriesKey}/`)
-      ) {
-        throw new CasePackageFailure(
-          "PATH_TRAVERSAL_REJECTED",
-          "Resolved DICOM target path violates series staging boundary.",
-          { canRetry: true },
-        )
-      }
-
-      const destPath = resolve(stagingRoot, targetRel)
-      const relCheck = relative(stagingRoot, destPath)
-      if (relCheck.startsWith("..") || isAbsolute(relCheck)) {
-        throw new CasePackageFailure(
-          "PATH_TRAVERSAL_REJECTED",
-          "Resolved DICOM destination escapes staging directory.",
-          { canRetry: true },
-        )
-      }
-
-      writeFileAtomic(destPath, entry.data)
+      if (timeoutTimer) clearTimeout(timeoutTimer)
     }
   }
 }

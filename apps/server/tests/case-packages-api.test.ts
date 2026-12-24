@@ -76,8 +76,91 @@ function makeMinimalDicomPart10(sopUid: string, payloadTag: string): Buffer {
   return Buffer.concat([preamble, magic, metaEl, sopEl, payload])
 }
 
+function makeImplicitVrLeDicomWithUndefinedSq(
+  sopUid: string,
+  payloadTag: string,
+): Buffer {
+  const preamble = Buffer.alloc(128, 0)
+  const magic = Buffer.from("DICM", "ascii")
+
+  const padEven = (s: string) => {
+    const raw = Buffer.from(s, "ascii")
+    return raw.byteLength % 2 === 1
+      ? Buffer.concat([raw, Buffer.from([0x00])])
+      : raw
+  }
+
+  // Group 0002 (always Explicit VR LE): TransferSyntaxUID = 1.2.840.10008.1.2 (Implicit VR LE)
+  // Intentionally omit (0002,0003) so extraction MUST parse Implicit VR LE dataset & skip SQ!
+  const tsBytes = padEven("1.2.840.10008.1.2")
+  const tsEl = Buffer.alloc(8 + tsBytes.byteLength)
+  tsEl.writeUInt16LE(0x0002, 0)
+  tsEl.writeUInt16LE(0x0010, 2)
+  tsEl.write("UI", 4, "ascii")
+  tsEl.writeUInt16LE(tsBytes.byteLength, 6)
+  tsBytes.copy(tsEl, 8)
+
+  // Implicit VR LE undefined-length sequence (0008,0006) containing an undefined-length item
+  const sqStart = Buffer.alloc(8)
+  sqStart.writeUInt16LE(0x0008, 0)
+  sqStart.writeUInt16LE(0x0006, 2)
+  sqStart.writeUInt32LE(0xffffffff, 4)
+
+  const itemStart = Buffer.alloc(8)
+  itemStart.writeUInt16LE(0xfffe, 0)
+  itemStart.writeUInt16LE(0xe000, 2)
+  itemStart.writeUInt32LE(0xffffffff, 4)
+
+  const innerVal = padEven("ISO_IR 100")
+  const innerEl = Buffer.alloc(8 + innerVal.byteLength)
+  innerEl.writeUInt16LE(0x0008, 0)
+  innerEl.writeUInt16LE(0x0005, 2)
+  innerEl.writeUInt32LE(innerVal.byteLength, 4)
+  innerVal.copy(innerEl, 8)
+
+  const itemEnd = Buffer.alloc(8)
+  itemEnd.writeUInt16LE(0xfffe, 0)
+  itemEnd.writeUInt16LE(0xe00d, 2)
+  itemEnd.writeUInt32LE(0, 4)
+
+  const sqEnd = Buffer.alloc(8)
+  sqEnd.writeUInt16LE(0xfffe, 0)
+  sqEnd.writeUInt16LE(0xe0dd, 2)
+  sqEnd.writeUInt32LE(0, 4)
+
+  // Implicit VR LE (0008,0018) SOPInstanceUID
+  const uidBytes = padEven(sopUid)
+  const sopEl = Buffer.alloc(8 + uidBytes.byteLength)
+  sopEl.writeUInt16LE(0x0008, 0)
+  sopEl.writeUInt16LE(0x0018, 2)
+  sopEl.writeUInt32LE(uidBytes.byteLength, 4)
+  uidBytes.copy(sopEl, 8)
+
+  const payload = Buffer.from(`IMPLICIT-VR-LE:${payloadTag}`, "utf8")
+  return Buffer.concat([
+    preamble,
+    magic,
+    tsEl,
+    sqStart,
+    itemStart,
+    innerEl,
+    itemEnd,
+    sqEnd,
+    sopEl,
+    payload,
+  ])
+}
+
 function createZipBuffer(
-  entries: ReadonlyArray<{ name: string; data: Buffer; compress?: boolean }>,
+  entries: ReadonlyArray<{
+    name: string
+    data: Buffer
+    compress?: boolean
+    gpFlag?: number
+    versionMadeBy?: number
+    externalFileAttr?: number
+    declaredUncompressedSize?: number
+  }>,
 ): Buffer {
   const localParts: Buffer[] = []
   const centralParts: Buffer[] = []
@@ -91,17 +174,22 @@ function createZipBuffer(
       ? deflateRawSync(uncompressed)
       : uncompressed
     const checksum = crc32(uncompressed) >>> 0
+    const declaredUncompressed =
+      entry.declaredUncompressedSize ?? uncompressed.byteLength
+    const gpFlag = entry.gpFlag ?? 0
+    const versionMadeBy = entry.versionMadeBy ?? 20
+    const externalFileAttr = (entry.externalFileAttr ?? 0) >>> 0
 
     const localHeader = Buffer.alloc(30 + nameBuf.byteLength)
     localHeader.writeUInt32LE(0x04034b50, 0)
     localHeader.writeUInt16LE(20, 4)
-    localHeader.writeUInt16LE(0, 6)
+    localHeader.writeUInt16LE(gpFlag, 6)
     localHeader.writeUInt16LE(method, 8)
     localHeader.writeUInt16LE(0, 10)
     localHeader.writeUInt16LE(0, 12)
     localHeader.writeUInt32LE(checksum, 14)
     localHeader.writeUInt32LE(compressed.byteLength, 18)
-    localHeader.writeUInt32LE(uncompressed.byteLength, 22)
+    localHeader.writeUInt32LE(declaredUncompressed, 22)
     localHeader.writeUInt16LE(nameBuf.byteLength, 26)
     localHeader.writeUInt16LE(0, 28)
     nameBuf.copy(localHeader, 30)
@@ -110,21 +198,21 @@ function createZipBuffer(
 
     const centralHeader = Buffer.alloc(46 + nameBuf.byteLength)
     centralHeader.writeUInt32LE(0x02014b50, 0)
-    centralHeader.writeUInt16LE(20, 4)
+    centralHeader.writeUInt16LE(versionMadeBy, 4)
     centralHeader.writeUInt16LE(20, 6)
-    centralHeader.writeUInt16LE(0, 8)
+    centralHeader.writeUInt16LE(gpFlag, 8)
     centralHeader.writeUInt16LE(method, 10)
     centralHeader.writeUInt16LE(0, 12)
     centralHeader.writeUInt16LE(0, 14)
     centralHeader.writeUInt32LE(checksum, 16)
     centralHeader.writeUInt32LE(compressed.byteLength, 20)
-    centralHeader.writeUInt32LE(uncompressed.byteLength, 24)
+    centralHeader.writeUInt32LE(declaredUncompressed, 24)
     centralHeader.writeUInt16LE(nameBuf.byteLength, 28)
     centralHeader.writeUInt16LE(0, 30)
     centralHeader.writeUInt16LE(0, 32)
     centralHeader.writeUInt16LE(0, 34)
     centralHeader.writeUInt16LE(0, 36)
-    centralHeader.writeUInt32LE(0, 38)
+    centralHeader.writeUInt32LE(externalFileAttr, 38)
     centralHeader.writeUInt32LE(offset, 42)
     nameBuf.copy(centralHeader, 46)
 
@@ -144,6 +232,61 @@ function createZipBuffer(
   eocd.writeUInt16LE(0, 20)
 
   return Buffer.concat([...localParts, centralBuf, eocd])
+}
+
+const VALID_TEST_CONTENT_ORIGINS = {
+  "original-imaging": {
+    category: "original-imaging",
+    displayLabelZh: "原始影像",
+    included: true,
+    immutable: true,
+  },
+  "reference-segmentation": {
+    category: "reference-segmentation",
+    displayLabelZh: "参考分割",
+    included: true,
+    immutable: true,
+    approvedByDefault: false,
+  },
+  "initial-display-scene": {
+    category: "initial-display-scene",
+    displayLabelZh: "初始场景",
+    included: true,
+    presentationOnly: true,
+  },
+  prediction: {
+    category: "prediction",
+    displayLabelZh: "无模型预测",
+    included: false,
+    status: "none",
+    modelCount: 0,
+  },
+  "manual-human-edit": {
+    category: "manual-human-edit",
+    displayLabelZh: "人工草稿",
+    included: false,
+    initialState: "empty",
+  },
+}
+
+const VALID_TEST_INITIAL_SCENE = {
+  schemaVersion: 1 as const,
+  originCategory: "initial-display-scene" as const,
+  name: "Initial Display Scene · CRLM-CT-1005",
+  layout: "mpr" as const,
+  show3DPanel: true,
+  windowWidth: 150,
+  windowLevel: 30,
+  windowPresetId: "liver-narrow",
+  crosshairVoxel: [124, 167, 87] as [number, number, number],
+  sliceIndex: 87,
+  targetSegmentNumber: 5,
+  targetSegmentLabel: "Tumor_1",
+  camera3D: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1 },
+  segmentAppearance: [
+    { segmentNumber: 1, segmentLabel: "Liver", visible: true, opacity: 0.35 },
+    { segmentNumber: 5, segmentLabel: "Tumor_1", visible: true, opacity: 0.65 },
+  ],
 }
 
 function createFixtureCaseOverride(caseVersion = "1.0.0") {
@@ -209,6 +352,7 @@ function createFixtureCaseOverride(caseVersion = "1.0.0") {
     segFiles,
     aggregateInventorySha256,
     licenseNoticeText,
+    initialDisplayScene: VALID_TEST_INITIAL_SCENE,
   }
 
   return {
@@ -246,30 +390,7 @@ function writeValidBundledPack(
   const licenseBuf = Buffer.from(fixture.licenseNoticeText, "utf8")
   writeFileSync(join(packDir, "LICENSE-NOTICE.md"), licenseBuf)
 
-  const initialDisplayScene = {
-    schemaVersion: 1,
-    originCategory: "initial-display-scene",
-    name: "Initial Display Scene · CRLM-CT-1005",
-    layout: "mpr",
-    show3DPanel: true,
-    windowWidth: 150,
-    windowLevel: 30,
-    windowPresetId: "liver-narrow",
-    crosshairVoxel: [124, 167, 87],
-    sliceIndex: 87,
-    targetSegmentNumber: 5,
-    targetSegmentLabel: "Tumor_1",
-    camera3D: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1 },
-    segmentAppearance: [
-      { segmentNumber: 1, segmentLabel: "Liver", visible: true, opacity: 0.35 },
-      {
-        segmentNumber: 5,
-        segmentLabel: "Tumor_1",
-        visible: true,
-        opacity: 0.65,
-      },
-    ],
-  }
+  const initialDisplayScene = VALID_TEST_INITIAL_SCENE
   const sceneBuf = Buffer.from(
     `${JSON.stringify(initialDisplayScene, null, 2)}\n`,
     "utf8",
@@ -280,6 +401,8 @@ function writeValidBundledPack(
     manifestSchemaVersion: 1,
     packId: fixture.override.caseId,
     packVersion: fixture.override.caseVersion,
+    contentOrigins: VALID_TEST_CONTENT_ORIGINS,
+    regularGrid: { dimensionsXYZ: [512, 512, 141] },
     initialDisplayScene,
     files: {
       aggregateInventorySha256: fixture.aggregateInventorySha256,
@@ -616,17 +739,18 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(ctFetchCount).toBe(1)
     expect(segFetchCount).toBe(1)
 
-    // Confirm state.json and staging ct.verified.json exist on disk
+    // Confirm state.json and nested staging/<caseId>/<version>/<attempt>/ct.verified.json exist
     expect(existsSync(join(cacheDir, "state.json"))).toBe(true)
-    const stagingCaseDir = join(
+    const stagingVersionDir = join(
       cacheDir,
       "staging",
       "default-case-crlm-ct-1005",
+      "1.0.0",
     )
-    const attemptDirs = readdirSync(stagingCaseDir)
+    const attemptDirs = readdirSync(stagingVersionDir)
     expect(attemptDirs.length).toBeGreaterThanOrEqual(1)
     expect(
-      existsSync(join(stagingCaseDir, attemptDirs[0]!, "ct.verified.json")),
+      existsSync(join(stagingVersionDir, attemptDirs[0]!, "ct.verified.json")),
     ).toBe(true)
 
     // Close runtime1 and create fresh runtime2 pointing at the SAME cacheDir (simulating restart)
@@ -804,15 +928,14 @@ describe("Versioned Case Package Manager & API (B2)", () => {
         join(cacheDir, "published", "default-case-crlm-ct-1005", "1.1.0"),
       ),
     ).toBe(false)
-    const quarantineDir = join(
+    const quarantineVersionDir = join(
       cacheDir,
       "quarantine",
       "default-case-crlm-ct-1005",
+      "1.1.0",
     )
-    expect(existsSync(quarantineDir)).toBe(true)
-    expect(
-      readdirSync(quarantineDir).some((entry) => entry.startsWith("1.1.0-")),
-    ).toBe(true)
+    expect(existsSync(quarantineVersionDir)).toBe(true)
+    expect(readdirSync(quarantineVersionDir).length).toBeGreaterThanOrEqual(1)
 
     // Prior v1.0.0 remains intact and ready
     const v1Detail = CasePackageDetailResponseSchema.parse(
@@ -843,9 +966,7 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(retryBody.data.casePackage.publishedAvailable).toBe(true)
     expect(retryBody.data.casePackage.lastError).toBeNull()
     expect(retryBody.data.casePackage.lastKnownGoodVersion).toBe("1.1.0")
-    expect(
-      readdirSync(quarantineDir).some((entry) => entry.startsWith("1.1.0-")),
-    ).toBe(false)
+    expect(existsSync(quarantineVersionDir)).toBe(false)
   })
 
   it("handles network failures with sanitized errors and canRetry while synthetic-liver-phantom remains ready offline", async () => {
@@ -1134,12 +1255,13 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(ctFetchCount).toBe(1)
 
     // Tamper 1 byte in staged CT file before resuming -> resume MUST re-verify and re-fetch CT
-    const stagingCaseDir = join(
+    const stagingVersionDir = join(
       cacheDir,
       "staging",
       "default-case-crlm-ct-1005",
+      "1.0.0",
     )
-    const attemptDir = join(stagingCaseDir, readdirSync(stagingCaseDir)[0]!)
+    const attemptDir = join(stagingVersionDir, readdirSync(stagingVersionDir)[0]!)
     const stagedCt1 = join(attemptDir, fixture.ct1Rel)
     const tamperedBytes = Buffer.from(readFileSync(stagedCt1))
     tamperedBytes[tamperedBytes.byteLength - 1] ^= 0xaa
@@ -1158,7 +1280,7 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(ctFetchCount).toBe(2)
     expect(segFetchCount).toBe(2)
 
-    // Delete a published CT slice and verify -> MISSING_PACK_FILE, quarantined, lastKnownGoodVersion preserved
+    // Delete a published CT slice and verify -> MISSING_PACK_FILE, quarantined, sole version broken so lastKnownGoodVersion cleared to null
     const publishedCt1 = join(
       cacheDir,
       "published",
@@ -1181,7 +1303,623 @@ describe("Versioned Case Package Manager & API (B2)", () => {
       "MISSING_PACK_FILE",
     )
     expect(verifiedMissing.data.casePackage.lastError?.canRetry).toBe(true)
-    expect(verifiedMissing.data.casePackage.lastKnownGoodVersion).toBe("1.0.0")
+    expect(verifiedMissing.data.casePackage.lastKnownGoodVersion).toBeNull()
     expect(verifiedMissing.data.casePackage.publishedAvailable).toBe(false)
+  })
+
+  it("rejects lying-header DEFLATE zip bombs, encrypted entries, and Unix symlink entries with zero partial writes", async () => {
+    const fixture = createFixtureCaseOverride("1.0.0")
+
+    // 1. Lying-header DEFLATE zip bomb: declares 100 bytes uncompressed while DEFLATE stream expands to 2 MiB
+    const cacheDirBomb = makeTempDir("ms-b2-zipbomb-")
+    const bombPayload = Buffer.alloc(2 * 1024 * 1024, 0x00)
+    const bombZip = createZipBuffer([
+      {
+        name: "1-001.dcm",
+        data: bombPayload,
+        compress: true,
+        declaredUncompressedSize: 100,
+      },
+    ])
+    const rtBomb = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDirBomb,
+      casePackageManifestOverrides: [fixture.override],
+      casePackageFetchImpl: async () =>
+        new Response(new Uint8Array(bombZip), { status: 200 }),
+    })
+    cleanups.push(() => rtBomb.close())
+    const bombRes = CasePackageActionResponseSchema.parse(
+      await (
+        await rtBomb.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(rtBomb),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(bombRes.data.casePackage.cacheStatus).toBe("failed")
+    expect(bombRes.data.casePackage.lastError?.code).toBe("INVALID_ARCHIVE")
+
+    // 2. Encrypted ZIP entry (GP bit 0) rejected cleanly
+    const cacheDirEnc = makeTempDir("ms-b2-zipenc-")
+    const encZip = createZipBuffer([
+      { name: "1-001.dcm", data: fixture.ct1Buf, gpFlag: 0x0001 },
+    ])
+    const rtEnc = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDirEnc,
+      casePackageManifestOverrides: [fixture.override],
+      casePackageFetchImpl: async () =>
+        new Response(new Uint8Array(encZip), { status: 200 }),
+    })
+    cleanups.push(() => rtEnc.close())
+    const encRes = CasePackageActionResponseSchema.parse(
+      await (
+        await rtEnc.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(rtEnc),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(encRes.data.casePackage.cacheStatus).toBe("failed")
+    expect(encRes.data.casePackage.lastError?.code).toBe("INVALID_ARCHIVE")
+
+    // 3. Unix symlink entry (host OS = 3, mode S_IFLNK = 0120000) rejected BEFORE any file is written
+    const cacheDirSym = makeTempDir("ms-b2-zipsym-")
+    const symZip = createZipBuffer([
+      { name: "1-001.dcm", data: fixture.ct1Buf },
+      {
+        name: "1-002.dcm",
+        data: Buffer.from("/etc/passwd"),
+        versionMadeBy: (3 << 8) | 20,
+        externalFileAttr: 0o120777 << 16,
+      },
+    ])
+    const rtSym = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDirSym,
+      casePackageManifestOverrides: [fixture.override],
+      casePackageFetchImpl: async () =>
+        new Response(new Uint8Array(symZip), { status: 200 }),
+    })
+    cleanups.push(() => rtSym.close())
+    const symRes = CasePackageActionResponseSchema.parse(
+      await (
+        await rtSym.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(rtSym),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(symRes.data.casePackage.cacheStatus).toBe("failed")
+    expect(symRes.data.casePackage.lastError?.code).toBe(
+      "PATH_TRAVERSAL_REJECTED",
+    )
+    // Zero partial writes to staging/ct/
+    const symStagingVer = join(
+      cacheDirSym,
+      "staging",
+      "default-case-crlm-ct-1005",
+      "1.0.0",
+    )
+    const symAttempt = readdirSync(symStagingVer)[0]!
+    expect(existsSync(join(symStagingVer, symAttempt, "ct"))).toBe(false)
+  })
+
+  it("extracts Implicit VR Little Endian DICOMs with undefined-length SQ and classifies corrupt DICOM headers as INVALID_DICOM", async () => {
+    const cacheDir = makeTempDir("ms-b2-implicit-vr-")
+    const ctUid = "1.2.826.0.1.3680043.8.498.3001"
+    const segUid = "1.2.826.0.1.3680043.8.498.3002"
+    const ctBuf = makeImplicitVrLeDicomWithUndefinedSq(ctUid, "ct-implicit")
+    const segBuf = makeImplicitVrLeDicomWithUndefinedSq(segUid, "seg-implicit")
+    const ctFiles = [
+      {
+        relativePath: `ct/${ctUid}.dcm`,
+        sopInstanceUID: ctUid,
+        byteLength: ctBuf.byteLength,
+        sha256: sha256(ctBuf),
+      },
+    ]
+    const segFiles = [
+      {
+        relativePath: `seg/${segUid}.dcm`,
+        sopInstanceUID: segUid,
+        byteLength: segBuf.byteLength,
+        sha256: sha256(segBuf),
+      },
+    ]
+    const override: CasePackageManifestOverride = {
+      caseId: "default-case-crlm-ct-1005",
+      caseVersion: "1.0.0",
+      ctSeriesInstanceUID: "1.2.826.0.1.3680043.8.498.9101",
+      segSeriesInstanceUID: "1.2.826.0.1.3680043.8.498.9102",
+      ctFiles,
+      segFiles,
+      aggregateInventorySha256: computeAggregateSha256([
+        ...ctFiles,
+        ...segFiles,
+      ]),
+      initialDisplayScene: VALID_TEST_INITIAL_SCENE,
+    }
+    const ctZip = createZipBuffer([{ name: "slice-a.dcm", data: ctBuf }])
+    const segZip = createZipBuffer([{ name: "seg-a.dcm", data: segBuf }])
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      casePackageManifestOverrides: [override],
+      casePackageFetchImpl: async (input) => {
+        const url = String(input)
+        if (url.includes("9101")) {
+          return new Response(new Uint8Array(ctZip), { status: 200 })
+        }
+        return new Response(new Uint8Array(segZip), { status: 200 })
+      },
+    })
+    cleanups.push(() => runtime.close())
+
+    const res = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(runtime),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(res.data.casePackage.cacheStatus).toBe("ready")
+    expect(res.data.casePackage.publishedAvailable).toBe(true)
+
+    // Corrupt DICOM header -> INVALID_DICOM (corrupt), NOT PATH_TRAVERSAL_REJECTED
+    const cacheDirBad = makeTempDir("ms-b2-bad-dicom-")
+    const badDicom = Buffer.concat([
+      Buffer.alloc(128, 0),
+      Buffer.from("DICM", "ascii"),
+      Buffer.from([0x02, 0x00, 0x03, 0x00, 0x55, 0x49, 0x08, 0x00]),
+      Buffer.from("NOT-AUID", "ascii"),
+    ])
+    const badZip = createZipBuffer([{ name: "bad.dcm", data: badDicom }])
+    const rtBad = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDirBad,
+      casePackageManifestOverrides: [override],
+      casePackageFetchImpl: async () =>
+        new Response(new Uint8Array(badZip), { status: 200 }),
+    })
+    cleanups.push(() => rtBad.close())
+
+    const badRes = CasePackageActionResponseSchema.parse(
+      await (
+        await rtBad.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(rtBad),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(badRes.data.casePackage.cacheStatus).toBe("corrupt")
+    expect(badRes.data.casePackage.lastError?.code).toBe("INVALID_DICOM")
+  })
+
+  it("handles concurrent prepare/retry/pause/verify safely, isolates nested version dirs, and sorts lastKnownGoodVersion by SemVer", async () => {
+    const cacheDir = makeTempDir("ms-b2-concurrency-")
+    const f100 = createFixtureCaseOverride("1.0.0")
+    const f100Rc1 = createFixtureCaseOverride("1.0.0-rc1")
+    const f120 = createFixtureCaseOverride("1.2.0")
+    const f1100 = createFixtureCaseOverride("1.10.0")
+
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const seriesParam = new URL(String(input)).searchParams.get(
+        "SeriesInstanceUID",
+      )
+      for (const f of [f100, f100Rc1, f120, f1100]) {
+        if (seriesParam === f.ctSeriesUid) {
+          await new Promise((r) => setTimeout(r, 15))
+          return new Response(new Uint8Array(f.ctZip), { status: 200 })
+        }
+        if (seriesParam === f.segSeriesUid) {
+          await new Promise((r) => setTimeout(r, 15))
+          return new Response(new Uint8Array(f.segZip), { status: 200 })
+        }
+      }
+      return new Response("Not Found", { status: 404 })
+    }
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      casePackageManifestOverrides: [
+        f100.override,
+        f100Rc1.override,
+        f120.override,
+        f1100.override,
+      ],
+      casePackageFetchImpl: mockFetch,
+    })
+    cleanups.push(() => runtime.close())
+    const headers = issueHeaders(runtime)
+
+    // Prepare 1.0.0-rc1, 1.2.0, and 1.10.0 first
+    for (const ver of ["1.0.0-rc1", "1.2.0", "1.10.0"]) {
+      const r = CasePackageActionResponseSchema.parse(
+        await (
+          await runtime.app.request(
+            `/v1/case-packages/default-case-crlm-ct-1005/${ver}/prepare`,
+            { method: "POST", headers, body: JSON.stringify({ wait: true }) },
+          )
+        ).json(),
+      )
+      expect(r.data.casePackage.cacheStatus).toBe("ready")
+    }
+    // SemVer sort: 1.10.0 > 1.2.0 (not lexicographical)
+    const afterSemver = CasePackageDetailResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.2.0",
+          { method: "GET", headers },
+        )
+      ).json(),
+    ).data
+    expect(afterSemver.lastKnownGoodVersion).toBe("1.10.0")
+
+    // Fire concurrent prepare + retry(clean) + pause + verify against 1.0.0
+    const results = await Promise.all([
+      runtime.app.request(
+        "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+        { method: "POST", headers, body: JSON.stringify({ wait: true }) },
+      ),
+      runtime.app.request(
+        "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/retry",
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ clean: true, wait: true }),
+        },
+      ),
+      runtime.app.request(
+        "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/pause",
+        { method: "POST", headers },
+      ),
+      runtime.app.request(
+        "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/verify",
+        { method: "POST", headers },
+      ),
+    ])
+    for (const r of results) {
+      expect([200, 202]).toContain(r.status)
+    }
+
+    // Cleaning 1.0.0 must NOT have deleted 1.0.0-rc1
+    expect(
+      existsSync(
+        join(cacheDir, "published", "default-case-crlm-ct-1005", "1.0.0-rc1"),
+      ),
+    ).toBe(true)
+
+    // Final retry(wait: true) cleanly finishes to ready
+    const finalRetry = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/retry",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ clean: true, wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(finalRetry.data.casePackage.cacheStatus).toBe("ready")
+  })
+
+  it("surfaces corrupt for deleted published dir, explicit bundled dir with missing/mismatched manifest, contentOrigins/license/scene tampering, .. untracked files, EISDIR, and preserves non-mutating read-only verify", async () => {
+    const fixture = createFixtureCaseOverride("1.0.0")
+
+    // 1. Deleted published dir at runtime + non-mutating WORKSPACE_READ verify vs mutating WORKSPACE_WRITE verify
+    const cacheDir = makeTempDir("ms-b2-verify-edge-")
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      casePackageManifestOverrides: [fixture.override],
+      casePackageFetchImpl: async (input) =>
+        new Response(
+          new Uint8Array(
+            String(input).includes(fixture.ctSeriesUid)
+              ? fixture.ctZip
+              : fixture.segZip,
+          ),
+          { status: 200 },
+        ),
+    })
+    cleanups.push(() => runtime.close())
+    const writeHeaders = issueHeaders(runtime, [
+      SERVICE_PERMISSIONS.WORKSPACE_READ,
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+    ])
+    const readHeaders = issueHeaders(
+      runtime,
+      [SERVICE_PERMISSIONS.WORKSPACE_READ],
+      "ro-verifier",
+    )
+
+    await runtime.app.request(
+      "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+      { method: "POST", headers: writeHeaders, body: JSON.stringify({ wait: true }) },
+    )
+
+    const pubDir = join(
+      cacheDir,
+      "published",
+      "default-case-crlm-ct-1005",
+      "1.0.0",
+    )
+
+    // Tamper 1 byte -> WORKSPACE_READ verify returns corrupt WITHOUT quarantining published/
+    const ct1Path = join(pubDir, fixture.ct1Rel)
+    const ct1Orig = readFileSync(ct1Path)
+    const ct1Bad = Buffer.from(ct1Orig)
+    ct1Bad[ct1Bad.byteLength - 1] ^= 0x0f
+    writeFileSync(ct1Path, ct1Bad)
+
+    const roVerify = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/verify",
+          { method: "POST", headers: readHeaders },
+        )
+      ).json(),
+    )
+    expect(roVerify.data.casePackage.cacheStatus).toBe("corrupt")
+    expect(roVerify.data.casePackage.lastError?.code).toBe(
+      "FILE_DIGEST_MISMATCH",
+    )
+    expect(roVerify.data.casePackage.lastKnownGoodVersion).toBeNull()
+    expect(existsSync(pubDir)).toBe(true) // NOT quarantined by read-only caller!
+
+    // Restore ct1, then delete entire published/ directory at runtime -> verify reports MISSING_PACK_FILE & clears lastKnownGoodVersion
+    writeFileSync(ct1Path, ct1Orig)
+    rmSync(pubDir, { recursive: true, force: true })
+    const deletedVerify = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/verify",
+          { method: "POST", headers: writeHeaders },
+        )
+      ).json(),
+    )
+    expect(deletedVerify.data.casePackage.cacheStatus).toBe("corrupt")
+    expect(deletedVerify.data.casePackage.lastError?.code).toBe(
+      "MISSING_PACK_FILE",
+    )
+    expect(deletedVerify.data.casePackage.lastKnownGoodVersion).toBeNull()
+
+    // 2. Explicit bundled dir with missing pack-manifest.json -> corrupt (not not_cached)
+    const bundledMissing = makeTempDir("ms-b2-bundled-missing-")
+    mkdirSync(
+      join(bundledMissing, "default-case-crlm-ct-1005", "1.0.0"),
+      { recursive: true },
+    )
+    const rtMissing = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: makeTempDir("ms-b2-c1-"),
+      bundledCasePacksDir: bundledMissing,
+      casePackageManifestOverrides: [fixture.override],
+    })
+    cleanups.push(() => rtMissing.close())
+    const dMissing = CasePackageDetailResponseSchema.parse(
+      await (
+        await rtMissing.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers: issueHeaders(rtMissing) },
+        )
+      ).json(),
+    ).data
+    expect(dMissing.cacheStatus).toBe("corrupt")
+    expect(dMissing.lastError?.code).toBe("MISSING_PACK_FILE")
+
+    // 3. Explicit bundled dir with version-mismatched pack-manifest.json -> PACK_VERSION_MISMATCH
+    const bundledMismatch = makeTempDir("ms-b2-bundled-mismatch-")
+    const packMismatch = writeValidBundledPack(bundledMismatch, fixture)
+    const badManifest = JSON.parse(
+      readFileSync(join(packMismatch, "pack-manifest.json"), "utf8"),
+    )
+    badManifest.packVersion = "9.9.9"
+    writeFileSync(
+      join(packMismatch, "pack-manifest.json"),
+      JSON.stringify(badManifest),
+    )
+    const rtMismatch = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: makeTempDir("ms-b2-c2-"),
+      bundledCasePacksDir: bundledMismatch,
+      casePackageManifestOverrides: [fixture.override],
+    })
+    cleanups.push(() => rtMismatch.close())
+    const dMismatch = CasePackageDetailResponseSchema.parse(
+      await (
+        await rtMismatch.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers: issueHeaders(rtMismatch) },
+        )
+      ).json(),
+    ).data
+    expect(dMismatch.cacheStatus).toBe("corrupt")
+    expect(dMismatch.lastError?.code).toBe("PACK_VERSION_MISMATCH")
+
+    // 4. Invalid contentOrigins, tampered LICENSE-NOTICE.md, out-of-bounds crosshairVoxel,
+    //    untracked ct/notes..txt (contains ".."), and EISDIR at expected file path -> all structured corrupt, zero HTTP 500
+    const bundledScenarios: Array<{
+      name: string
+      mutate: (packDir: string) => void
+      expectedCode: string
+    }> = [
+      {
+        name: "missing contentOrigins",
+        mutate: (dir) => {
+          const m = JSON.parse(
+            readFileSync(join(dir, "pack-manifest.json"), "utf8"),
+          )
+          delete m.contentOrigins
+          writeFileSync(join(dir, "pack-manifest.json"), JSON.stringify(m))
+        },
+        expectedCode: "INVALID_CONTENT_ORIGINS",
+      },
+      {
+        name: "tampered LICENSE-NOTICE.md",
+        mutate: (dir) => {
+          writeFileSync(join(dir, "LICENSE-NOTICE.md"), "Tampered license\n")
+        },
+        expectedCode: "FILE_DIGEST_MISMATCH",
+      },
+      {
+        name: "out-of-bounds crosshairVoxel in initial-display-scene.json",
+        mutate: (dir) => {
+          const s = JSON.parse(
+            readFileSync(join(dir, "initial-display-scene.json"), "utf8"),
+          )
+          s.crosshairVoxel = [999, 167, 87]
+          const buf = Buffer.from(JSON.stringify(s))
+          writeFileSync(join(dir, "initial-display-scene.json"), buf)
+          const m = JSON.parse(
+            readFileSync(join(dir, "pack-manifest.json"), "utf8"),
+          )
+          m.files.initialDisplayScene = {
+            relativePath: "initial-display-scene.json",
+            byteLength: buf.byteLength,
+            sha256: sha256(buf),
+          }
+          writeFileSync(join(dir, "pack-manifest.json"), JSON.stringify(m))
+        },
+        expectedCode: "INVALID_INITIAL_SCENE",
+      },
+      {
+        name: "untracked file containing .. in filename",
+        mutate: (dir) => {
+          writeFileSync(join(dir, "ct", "notes..txt"), "unexpected")
+        },
+        expectedCode: "UNEXPECTED_PACK_FILE",
+      },
+      {
+        name: "EISDIR directory at expected DICOM file path",
+        mutate: (dir) => {
+          const target = join(dir, fixture.ct1Rel)
+          rmSync(target)
+          mkdirSync(target, { recursive: true })
+        },
+        expectedCode: "FILE_DIGEST_MISMATCH",
+      },
+    ]
+
+    for (const scenario of bundledScenarios) {
+      const bDir = makeTempDir("ms-b2-scen-")
+      const pDir = writeValidBundledPack(bDir, fixture)
+      scenario.mutate(pDir)
+
+      const rt = createServerRuntime({
+        persistentWorker: false,
+        caseRoots: [],
+        caseCacheDir: makeTempDir("ms-b2-scen-cache-"),
+        bundledCasePacksDir: bDir,
+        casePackageManifestOverrides: [fixture.override],
+      })
+      cleanups.push(() => rt.close())
+
+      const listResp = await rt.app.request("/v1/case-packages", {
+        method: "GET",
+        headers: issueHeaders(rt),
+      })
+      expect(listResp.status, scenario.name).toBe(200)
+      const listRaw = await listResp.text()
+      expect(containsLocalFilesystemPath(listRaw), scenario.name).toBe(false)
+      const listParsed = CasePackageListResponseSchema.parse(JSON.parse(listRaw))
+      const entry = listParsed.data.items.find(
+        (i) => i.caseId === "default-case-crlm-ct-1005",
+      )!
+      expect(entry.cacheStatus, scenario.name).toBe("corrupt")
+      expect(entry.lastError?.code, scenario.name).toBe(scenario.expectedCode)
+    }
+  })
+
+  it("kicks off non-blocking background preparation when autoPrepareDefaultCase is enabled", async () => {
+    const cacheDir = makeTempDir("ms-b2-autoprep-")
+    const fixture = createFixtureCaseOverride("1.0.0")
+    const gate = createDeferred<void>()
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      casePackageManifestOverrides: [fixture.override],
+      autoPrepareDefaultCase: true,
+      casePackageFetchImpl: async (input) => {
+        await gate.promise
+        return new Response(
+          new Uint8Array(
+            String(input).includes(fixture.ctSeriesUid)
+              ? fixture.ctZip
+              : fixture.segZip,
+          ),
+          { status: 200 },
+        )
+      },
+    })
+    cleanups.push(() => runtime.close())
+    const headers = issueHeaders(runtime)
+
+    // Immediately accessible without blocking while background prepare is in progress
+    const initial = CasePackageDetailResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers },
+        )
+      ).json(),
+    ).data
+    expect(["downloading", "not_cached"]).toContain(initial.cacheStatus)
+
+    gate.resolve()
+    // Poll briefly until background prepare reaches ready
+    let finalStatus = initial.cacheStatus
+    for (let i = 0; i < 40; i += 1) {
+      const curr = CasePackageDetailResponseSchema.parse(
+        await (
+          await runtime.app.request(
+            "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+            { method: "GET", headers },
+          )
+        ).json(),
+      ).data
+      finalStatus = curr.cacheStatus
+      if (finalStatus === "ready") break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    expect(finalStatus).toBe("ready")
   })
 })

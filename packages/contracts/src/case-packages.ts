@@ -1,25 +1,13 @@
 import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
-import { containsLocalFilesystemPath } from "./paths.js"
+import { containsNestedLocalFilesystemPath } from "./paths.js"
 import { SceneCamera3DSchema, SceneLayoutModeSchema } from "./scene.js"
 import { SCHEMA_VERSION } from "./spatial.js"
 import { SafeIdSchema, SafeRelativeRefSchema } from "./store.js"
 
-function hasNestedLocalFilesystemPath(value: unknown): boolean {
-  if (typeof value === "string") {
-    return containsLocalFilesystemPath(value)
-  }
-  if (Array.isArray(value)) {
-    return value.some((entry) => hasNestedLocalFilesystemPath(entry))
-  }
-  if (value !== null && typeof value === "object") {
-    return Object.values(value).some((entry) =>
-      hasNestedLocalFilesystemPath(entry),
-    )
-  }
-  return false
-}
+const NO_LOCAL_PATH_ERROR =
+  "Public case package payload must not leak local filesystem paths."
 
 export const CasePackageSourceKindSchema = z.enum([
   "bundled-offline-pack",
@@ -55,13 +43,17 @@ export const CaseSeriesStepStatusSchema = z.enum([
 ])
 export type CaseSeriesStepStatus = z.infer<typeof CaseSeriesStepStatusSchema>
 
-export const CasePackageErrorSchema = z.looseObject({
-  code: SafePublicStringSchema,
-  message: SafePublicStringSchema,
-  canRetry: z.boolean(),
-  relativePath: SafeRelativeRefSchema.nullable().optional(),
-  occurredAt: z.iso.datetime().optional(),
-})
+export const CasePackageErrorSchema = z
+  .looseObject({
+    code: SafePublicStringSchema,
+    message: SafePublicStringSchema,
+    canRetry: z.boolean(),
+    relativePath: SafeRelativeRefSchema.nullable().optional(),
+    occurredAt: z.iso.datetime().optional(),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: NO_LOCAL_PATH_ERROR,
+  })
 export type CasePackageError = z.infer<typeof CasePackageErrorSchema>
 
 export const CaseSeriesProgressSchema = z.looseObject({
@@ -147,14 +139,14 @@ export const CasePackageInitialDisplaySceneSchema = z
       .array(CasePackageInitialSceneSegmentAppearanceSchema)
       .min(1),
   })
-  .refine((value) => !hasNestedLocalFilesystemPath(value), {
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
     message: "Initial display scene must not leak local filesystem paths.",
   })
 export type CasePackageInitialDisplayScene = z.infer<
   typeof CasePackageInitialDisplaySceneSchema
 >
 
-export const CasePackageSummarySchema = z.looseObject({
+const CasePackageSummaryBaseSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   caseId: SafeIdSchema,
   caseVersion: SafeIdSchema,
@@ -178,12 +170,19 @@ export const CasePackageSummarySchema = z.looseObject({
   lastError: CasePackageErrorSchema.nullable(),
   associatedProjectCount: z.number().int().nonnegative(),
 })
+
+export const CasePackageSummarySchema = CasePackageSummaryBaseSchema.refine(
+  (value) => !containsNestedLocalFilesystemPath(value),
+  { message: NO_LOCAL_PATH_ERROR },
+)
 export type CasePackageSummary = z.infer<typeof CasePackageSummarySchema>
 
-export const CasePackageDetailSchema = CasePackageSummarySchema.extend({
+export const CasePackageDetailSchema = CasePackageSummaryBaseSchema.extend({
   initialDisplayScene: CasePackageInitialDisplaySceneSchema,
   licenseNoticeText: SafePublicStringSchema,
   publishedAvailable: z.boolean(),
+}).refine((value) => !containsNestedLocalFilesystemPath(value), {
+  message: NO_LOCAL_PATH_ERROR,
 })
 export type CasePackageDetail = z.infer<typeof CasePackageDetailSchema>
 

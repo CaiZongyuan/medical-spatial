@@ -272,6 +272,39 @@ describe("Case Package Contracts (B2)", () => {
         },
       }),
     ).toThrow()
+
+    // Forward-slash Windows paths, macOS /private/var & /Volumes, Linux /mnt, and loose extra keys
+    expect(() =>
+      CasePackageSummarySchema.parse({
+        ...baseSummary,
+        extraMeta: "D:/Projects/secret/cache",
+      }),
+    ).toThrow()
+
+    expect(() =>
+      CasePackageSummarySchema.parse({
+        ...baseSummary,
+        lastError: {
+          code: "STORAGE_IO_ERROR",
+          message: "Failed at /private/var/folders/tmp/pack",
+          canRetry: true,
+        },
+      }),
+    ).toThrow()
+
+    expect(() =>
+      CasePackageDetailSchema.parse({
+        ...baseDetail,
+        extraDetailField: "/Volumes/ClinicalDrive/patient-01",
+      }),
+    ).toThrow()
+
+    expect(() =>
+      CasePackageSummarySchema.parse({
+        ...baseSummary,
+        attribution: "Mounted at /mnt/c/Users/dev/data",
+      }),
+    ).toThrow()
   })
 
   it("exports case package JSON Schemas via exportContractJsonSchemas()", () => {
