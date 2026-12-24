@@ -547,6 +547,7 @@ function resolveCommentBindingForCreate(params: {
   readonly rawDeliveryId?: unknown
   readonly rawCommentGrantId?: unknown
   readonly requireExists: boolean
+  readonly rejectTerminalDelivery?: boolean
 }): {
   readonly commentId: string | null
   readonly deliveryId: string | null
@@ -555,6 +556,8 @@ function resolveCommentBindingForCreate(params: {
   readonly effectivePrincipal: AuthPrincipal
 } {
   const { principal, store, projectId, requireExists } = params
+  const rejectTerminalDelivery =
+    params.rejectTerminalDelivery ?? requireExists
 
   const parsedCommentId =
     typeof params.rawCommentId === "string" && params.rawCommentId.trim()
@@ -711,6 +714,40 @@ function resolveCommentBindingForCreate(params: {
             reason: "COMMENT_GRANT_MISMATCH",
             commentId,
             grantId: grant.grantId,
+          },
+        },
+      )
+    }
+    if (
+      rejectTerminalDelivery &&
+      (grant.deliveryStatus === "cancelled" || grant.status === "revoked")
+    ) {
+      throw new CoreStoreError(
+        "REVISION_CONFLICT",
+        `Comment delivery "${grant.deliveryId}" has been cancelled and cannot bind a new research run.`,
+        {
+          details: {
+            reason: "DELIVERY_CANCELLED",
+            deliveryId: grant.deliveryId,
+            grantId: grant.grantId,
+            deliveryStatus: grant.deliveryStatus,
+            cancelledAt: grant.cancelledAt ?? null,
+          },
+        },
+      )
+    }
+    if (rejectTerminalDelivery && grant.deliveryStatus === "replied") {
+      throw new CoreStoreError(
+        "REVISION_CONFLICT",
+        `Comment delivery "${grant.deliveryId}" has already been replied to and cannot bind a new research run.`,
+        {
+          details: {
+            reason: "DELIVERY_ALREADY_REPLIED",
+            deliveryId: grant.deliveryId,
+            grantId: grant.grantId,
+            deliveryStatus: grant.deliveryStatus,
+            replyId: grant.replyId ?? null,
+            repliedAt: grant.repliedAt ?? null,
           },
         },
       )

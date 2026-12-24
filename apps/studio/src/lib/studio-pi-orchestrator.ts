@@ -20,6 +20,8 @@ import {
 } from "@medical-spatial/agent-sdk"
 import type {
   ArtifactRef,
+  CommentDeliveryListItem,
+  CommentDeliveryRecord,
   ExecEnvironmentLock,
   ExecExpectedOutputs,
   ExecInputScopeInput,
@@ -28,7 +30,6 @@ import type {
   MaskBboxXYZHalfOpen,
   ObservationBundleOutput,
   PatchEncoding,
-  ResearchRunRecord,
   ReviewRequestRecord,
   VerificationEvidenceBundle,
 } from "@medical-spatial/contracts"
@@ -369,16 +370,26 @@ export interface SpatialCommentTaskInput {
     | "exec.requestAuthorization"
 }
 
+export type SpatialCommentNonExecutingStatus =
+  | "already_replied"
+  | "claimed_by_other_session"
+  | "reassigned_to_other_session"
+  | "delivery_cancelled"
+
 export interface SpatialCommentTaskOutcome {
   readonly status:
     | "completed"
     | "deduplicated"
+    | SpatialCommentNonExecutingStatus
     | "awaiting_compute_authorization"
     | "stopped"
   readonly deliveryId: string
   readonly commentId: string
   readonly runId: string
   readonly intent: "ask" | "edit"
+  readonly claimedBySessionId?: string | null
+  readonly targetSessionId?: string | null
+  readonly existingReplyId?: string | null
   readonly observedSlices: readonly number[]
   readonly observationIds: readonly string[]
   readonly observationPixelsTotal: number
@@ -511,6 +522,183 @@ function extractVerificationEvidence(
   bundleOut: ObservationBundleOutput,
 ): VerificationEvidenceBundle | null {
   return bundleOut.verificationEvidence ?? null
+}
+
+interface ParsedCoreErrorInfo {
+  readonly httpStatus: number | null
+  readonly code: string | null
+  readonly reason: string | null
+  readonly retryable: boolean
+  readonly details: Record<string, unknown>
+  readonly name: string | null
+  readonly message: string
+}
+
+const TRANSIENT_ERROR_CODES = new Set([
+  "SERVICE_UNAVAILABLE",
+  "UPSTREAM_UNAVAILABLE",
+  "WORKER_UNAVAILABLE",
+  "WORKER_CRASHED",
+  "TIMEOUT",
+  "NETWORK_ERROR",
+  "RATE_LIMITED",
+])
+
+const TRANSIENT_TRANSPORT_CODE_RE =
+  /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_)/i
+
+const TRANSIENT_TRANSPORT_MESSAGE_RE =
+  /fetch failed|network|socket hang up|econnrefused|econnreset|etimedout|temporarily unavailable/i
+
+function readNullableString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null
+}
+
+function inspectCoreError(err: unknown): ParsedCoreErrorInfo {
+  if (!err || typeof err !== "object") {
+    return {
+      httpStatus: null,
+      code: null,
+      reason: null,
+      retryable: false,
+      details: {},
+      name: null,
+      message: String(err),
+    }
+  }
+  const rec = err as {
+    httpStatus?: unknown
+    status?: unknown
+    code?: unknown
+    retryable?: unknown
+    details?: unknown
+    name?: unknown
+    message?: unknown
+  }
+  const httpStatus =
+    typeof rec.httpStatus === "number"
+      ? rec.httpStatus
+      : typeof rec.status === "number"
+        ? rec.status
+        : null
+  const code = typeof rec.code === "string" ? rec.code : null
+  const details =
+    rec.details && typeof rec.details === "object"
+      ? (rec.details as Record<string, unknown>)
+      : {}
+  return {
+    httpStatus,
+    code,
+    reason: readNullableString(details.reason),
+    retryable: Boolean(rec.retryable),
+    details,
+    name: typeof rec.name === "string" ? rec.name : null,
+    message: typeof rec.message === "string" ? rec.message : String(err),
+  }
+}
+
+function isTransientDeliveryError(err: unknown): boolean {
+  const info = inspectCoreError(err)
+  if (info.httpStatus !== null) {
+    if (
+      info.httpStatus >= 500 ||
+      info.httpStatus === 408 ||
+      info.httpStatus === 429
+    ) {
+      return true
+    }
+    // Explicit 4xx client/conflict/auth responses are never transient transport outages
+    if (info.httpStatus >= 400 && info.httpStatus < 500) {
+      return false
+    }
+  }
+  if (info.code && TRANSIENT_ERROR_CODES.has(info.code)) {
+    return true
+  }
+  if (info.retryable) {
+    return true
+  }
+  if (info.code && TRANSIENT_TRANSPORT_CODE_RE.test(info.code)) {
+    return true
+  }
+  if (info.name === "AbortError" || info.name === "TimeoutError") {
+    return true
+  }
+  if (
+    info.httpStatus === null &&
+    (err instanceof TypeError ||
+      TRANSIENT_TRANSPORT_MESSAGE_RE.test(info.message))
+  ) {
+    return true
+  }
+  return false
+}
+
+function makeDeliveryClaimUnavailableError(
+  stage:
+    | "inspectDelivery"
+    | "claimDelivery"
+    | "runs.list"
+    | "runs.inspect"
+    | "listRecoverableDeliveries",
+  subjectId: string,
+  err: unknown,
+): StudioUiBridgeError {
+  const info = inspectCoreError(err)
+  return new StudioUiBridgeError(
+    "DELIVERY_CLAIM_UNAVAILABLE",
+    `Delivery preflight (${stage}) temporarily unavailable for "${subjectId}"; refusing to proceed fail-open.`,
+    {
+      retryable: true,
+      stage,
+      subjectId,
+      causeCode: info.code ?? "TRANSIENT_ERROR",
+      causeHttpStatus: info.httpStatus,
+      causeMessage: info.message,
+    },
+  )
+}
+
+async function callDeliveryPreflight<T>(
+  stage:
+    | "inspectDelivery"
+    | "claimDelivery"
+    | "runs.list"
+    | "runs.inspect"
+    | "listRecoverableDeliveries",
+  subjectId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await fn()
+  } catch (err) {
+    if (isTransientDeliveryError(err)) {
+      throw makeDeliveryClaimUnavailableError(stage, subjectId, err)
+    }
+    throw err
+  }
+}
+
+const CLAIM_CONFLICT_REASONS = new Set([
+  "DELIVERY_ALREADY_CLAIMED",
+  "DELIVERY_SESSION_MISMATCH",
+  "DELIVERY_ALREADY_REPLIED",
+  "DELIVERY_CANCELLED",
+] as const)
+
+type ClaimConflictReason =
+  | "DELIVERY_ALREADY_CLAIMED"
+  | "DELIVERY_SESSION_MISMATCH"
+  | "DELIVERY_ALREADY_REPLIED"
+  | "DELIVERY_CANCELLED"
+
+function isClaimConflictReason(
+  reason: string | null,
+): reason is ClaimConflictReason {
+  return (
+    reason !== null &&
+    CLAIM_CONFLICT_REASONS.has(reason as ClaimConflictReason)
+  )
 }
 
 /**
@@ -1162,8 +1350,249 @@ export class StudioPiAgentOrchestrator {
   }
 
   /**
+   * Reconnect recovery helper: queries Core for deliveries belonging to this
+   * session that still require execution or resumption — pending deliveries
+   * targeted at this session AND already-claimed deliveries owned by this
+   * session — deduplicated by `deliveryId`.
+   */
+  async listRecoverableDeliveries(options?: {
+    readonly commentId?: string
+    readonly intent?: "ask" | "edit"
+    readonly signal?: AbortSignal
+  }): Promise<readonly CommentDeliveryListItem[]> {
+    const pc = this.client.projects.open(this.taskScope.projectId, {
+      workspaceId: this.taskScope.workspaceId,
+    })
+    const common = {
+      ...(options?.commentId ? { commentId: options.commentId } : {}),
+      ...(options?.intent ? { intent: options.intent } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }
+    const [pendingRes, claimedRes] = await callDeliveryPreflight(
+      "listRecoverableDeliveries",
+      this.sessionId,
+      () =>
+        Promise.all([
+          pc.comments.listDeliveries({
+            ...common,
+            targetSessionId: this.sessionId,
+            deliveryStatus: "pending",
+          }),
+          pc.comments.listDeliveries({
+            ...common,
+            claimedBySessionId: this.sessionId,
+            deliveryStatus: "claimed",
+          }),
+        ]),
+    )
+    const byDeliveryId = new Map<string, CommentDeliveryListItem>()
+    // Prefer claimed records first if a delivery transitioned between the two queries
+    for (const item of claimedRes.items) {
+      if (item.delivery.claimedBySessionId === this.sessionId) {
+        byDeliveryId.set(item.delivery.deliveryId, item)
+      }
+    }
+    for (const item of pendingRes.items) {
+      if (
+        !byDeliveryId.has(item.delivery.deliveryId) &&
+        item.delivery.targetSessionId === this.sessionId
+      ) {
+        byDeliveryId.set(item.delivery.deliveryId, item)
+      }
+    }
+    return Array.from(byDeliveryId.values())
+  }
+
+  private buildNonExecutingOutcome(
+    input: SpatialCommentTaskInput,
+    status: SpatialCommentNonExecutingStatus,
+    details: {
+      readonly claimedBySessionId?: string | null
+      readonly targetSessionId?: string | null
+      readonly existingReplyId?: string | null
+      readonly replyId?: string | null
+      readonly candidateRef?: ArtifactRef | null
+      readonly reviewId?: string | null
+    } = {},
+  ): SpatialCommentTaskOutcome {
+    const metrics = this.toolRegistry.getMetrics()
+    return {
+      status,
+      deliveryId: input.deliveryId,
+      commentId: input.commentId,
+      runId: "",
+      intent: input.intent,
+      claimedBySessionId: details.claimedBySessionId ?? null,
+      targetSessionId: details.targetSessionId ?? null,
+      existingReplyId: details.existingReplyId ?? null,
+      observedSlices: input.observeSliceIndices ?? [],
+      observationIds: [],
+      observationPixelsTotal: metrics.observationPixelsTotal,
+      draftId: null,
+      candidateRef: details.candidateRef ?? null,
+      reviewId: details.reviewId ?? null,
+      review: null,
+      replyId: details.replyId ?? details.existingReplyId ?? null,
+      authorizationId: null,
+      verificationEvidence: null,
+      coreReceiptPrechecks: [],
+      replayedFromCoreReceiptCount: 0,
+      duplicateCoreWrites: 0,
+      metrics,
+    }
+  }
+
+  private recordAlreadyRepliedSummary(
+    input: SpatialCommentTaskInput,
+    details: {
+      readonly replyId: string | null
+      readonly candidateRef?: ArtifactRef | null
+      readonly reviewId?: string | null
+      readonly repliedAt?: string | null
+    },
+  ): void {
+    this.storage.recordHandledDelivery({
+      deliveryId: input.deliveryId,
+      commentId: input.commentId,
+      intent: input.intent,
+      runId: "",
+      status: "completed",
+      draftId: null,
+      candidateRef: details.candidateRef ?? null,
+      reviewId: details.reviewId ?? null,
+      replyId: details.replyId,
+      authorizationId: null,
+      observationIds: [],
+      completedAt: details.repliedAt ?? new Date().toISOString(),
+    })
+  }
+
+  private classifyDeliveryForNonExecution(
+    input: SpatialCommentTaskInput,
+    delivery: CommentDeliveryRecord,
+    grantStatus: string | undefined,
+  ): SpatialCommentTaskOutcome | null {
+    const effectiveGrantStatus = grantStatus ?? delivery.grantStatus
+    if (delivery.deliveryStatus === "replied") {
+      const existingReplyId = delivery.replyId ?? null
+      this.recordAlreadyRepliedSummary(input, {
+        replyId: existingReplyId,
+        candidateRef: delivery.linkedCandidate ?? null,
+        reviewId: delivery.linkedReviewId ?? null,
+        repliedAt: delivery.repliedAt ?? null,
+      })
+      return this.buildNonExecutingOutcome(input, "already_replied", {
+        claimedBySessionId: delivery.claimedBySessionId ?? null,
+        targetSessionId: delivery.targetSessionId ?? null,
+        existingReplyId,
+        replyId: existingReplyId,
+        candidateRef: delivery.linkedCandidate ?? null,
+        reviewId: delivery.linkedReviewId ?? null,
+      })
+    }
+    if (
+      delivery.deliveryStatus === "cancelled" ||
+      effectiveGrantStatus === "revoked"
+    ) {
+      return this.buildNonExecutingOutcome(input, "delivery_cancelled", {
+        claimedBySessionId: delivery.claimedBySessionId ?? null,
+        targetSessionId: delivery.targetSessionId ?? null,
+        existingReplyId: delivery.replyId ?? null,
+      })
+    }
+    if (
+      delivery.deliveryStatus === "claimed" &&
+      delivery.claimedBySessionId !== this.sessionId
+    ) {
+      return this.buildNonExecutingOutcome(input, "claimed_by_other_session", {
+        claimedBySessionId: delivery.claimedBySessionId ?? null,
+        targetSessionId: delivery.targetSessionId ?? null,
+        existingReplyId: delivery.replyId ?? null,
+      })
+    }
+    if (
+      delivery.deliveryStatus === "pending" &&
+      delivery.targetSessionId !== null &&
+      delivery.targetSessionId !== this.sessionId
+    ) {
+      return this.buildNonExecutingOutcome(
+        input,
+        "reassigned_to_other_session",
+        {
+          claimedBySessionId: delivery.claimedBySessionId ?? null,
+          targetSessionId: delivery.targetSessionId ?? null,
+          existingReplyId: delivery.replyId ?? null,
+        },
+      )
+    }
+    return null
+  }
+
+  private async resolveClaimConflictOutcome(
+    pc: ReturnType<MedicalSpatialClient["projects"]["open"]>,
+    input: SpatialCommentTaskInput,
+    reason: ClaimConflictReason,
+    errorDetails: Record<string, unknown>,
+  ): Promise<SpatialCommentTaskOutcome> {
+    // Best-effort re-inspect to capture authoritative latest ownership/reply metadata
+    if (typeof pc.comments.inspectDelivery === "function") {
+      try {
+        const refreshed = await pc.comments.inspectDelivery(input.deliveryId)
+        const classified = this.classifyDeliveryForNonExecution(
+          input,
+          refreshed.delivery,
+          refreshed.grant?.status,
+        )
+        if (classified) {
+          return classified
+        }
+      } catch {
+        // Claim was already authoritatively rejected with 409; fall back to conflict details
+      }
+    }
+
+    const claimedBySessionId = readNullableString(
+      errorDetails.claimedBySessionId,
+    )
+    const targetSessionId = readNullableString(errorDetails.expectedSessionId)
+    const existingReplyId = readNullableString(errorDetails.replyId)
+
+    if (reason === "DELIVERY_ALREADY_REPLIED") {
+      this.recordAlreadyRepliedSummary(input, {
+        replyId: existingReplyId,
+        repliedAt: readNullableString(errorDetails.repliedAt),
+      })
+      return this.buildNonExecutingOutcome(input, "already_replied", {
+        claimedBySessionId,
+        targetSessionId,
+        existingReplyId,
+        replyId: existingReplyId,
+      })
+    }
+    if (reason === "DELIVERY_CANCELLED") {
+      return this.buildNonExecutingOutcome(input, "delivery_cancelled", {
+        claimedBySessionId,
+        targetSessionId,
+        existingReplyId,
+      })
+    }
+    if (reason === "DELIVERY_ALREADY_CLAIMED") {
+      return this.buildNonExecutingOutcome(input, "claimed_by_other_session", {
+        claimedBySessionId,
+        targetSessionId,
+        existingReplyId,
+      })
+    }
+    return this.buildNonExecutingOutcome(input, "reassigned_to_other_session", {
+      claimedBySessionId,
+      targetSessionId,
+      existingReplyId,
+    })
+  }
+
+  /**
    * Executes an authorized spatial comment task end-to-end against real Core:
-   * - Duplicate delivery deduplication (local store + Core run/delivery check)
+   * - Fail-closed delivery inspection, per-session atomic claim, and run dedup
    * - Independent observation (montage + segmentation.inspect) without moving user slice
    * - Optional Python compute authorization request (`exec.requestAuthorization`)
    * - Bounded candidate draft edit + 4-pillar verification + `draft.submitReview` + `comment.reply`
@@ -1213,7 +1642,7 @@ export class StudioPiAgentOrchestrator {
       workspaceId: this.taskScope.workspaceId,
     })
 
-    // 0. Duplicate delivery deduplication (check isolated Agent store + Core!)
+    // Step 0: Local deduplication in isolated Agent store (0 Core calls, 0 runs.create)
     const cachedDelivery = this.storage.getHandledDelivery(input.deliveryId)
     if (cachedDelivery && cachedDelivery.status === "completed") {
       return {
@@ -1222,6 +1651,7 @@ export class StudioPiAgentOrchestrator {
         commentId: input.commentId,
         runId: cachedDelivery.runId,
         intent: input.intent,
+        existingReplyId: cachedDelivery.replyId,
         observedSlices: input.observeSliceIndices ?? [],
         observationIds: cachedDelivery.observationIds,
         observationPixelsTotal:
@@ -1240,17 +1670,115 @@ export class StudioPiAgentOrchestrator {
       }
     }
 
-    // Also inspect Core runs for this deliveryId to prevent duplicate execution across restarts!
-    const existingRuns = await pc.runs
-      .list({ deliveryId: input.deliveryId })
-      .catch(() => ({ items: [] as ResearchRunRecord[] }))
+    // Step 1: Fail-closed delivery inspection (if implemented on client)
+    if (typeof pc.comments.inspectDelivery === "function") {
+      const delInspected = await callDeliveryPreflight(
+        "inspectDelivery",
+        input.deliveryId,
+        () => pc.comments.inspectDelivery(input.deliveryId),
+      )
+      const preflightStop = this.classifyDeliveryForNonExecution(
+        input,
+        delInspected.delivery,
+        delInspected.grant?.status,
+      )
+      if (preflightStop) {
+        return preflightStop
+      }
+    }
+
+    // Step 2: Atomic per-session claim / self-reclaim verification (fail-closed)
+    let claimedDelivery: CommentDeliveryRecord | null = null
+    try {
+      const claimRes = await callDeliveryPreflight(
+        "claimDelivery",
+        input.deliveryId,
+        () =>
+          pc.comments.claimDelivery({
+            deliveryId: input.deliveryId,
+            sessionId: this.sessionId,
+            idempotencyKey: `pi-claim-${input.deliveryId}-${this.sessionId}`,
+          }),
+      )
+      claimedDelivery = claimRes?.delivery ?? null
+    } catch (err) {
+      if (err instanceof StudioUiBridgeError) {
+        throw err
+      }
+      const info = inspectCoreError(err)
+      const isConflict =
+        info.httpStatus === 409 ||
+        info.code === "REVISION_CONFLICT" ||
+        info.code === "IDEMPOTENCY_CONFLICT"
+      if (isConflict) {
+        if (
+          info.code !== "IDEMPOTENCY_CONFLICT" &&
+          isClaimConflictReason(info.reason)
+        ) {
+          return this.resolveClaimConflictOutcome(
+            pc,
+            input,
+            info.reason,
+            info.details,
+          )
+        }
+        const conflictKind =
+          info.code === "IDEMPOTENCY_CONFLICT"
+            ? "an idempotency conflict"
+            : `409 conflict (${info.reason ?? info.code ?? "CONFLICT"})`
+        throw new StudioUiBridgeError(
+          "DELIVERY_CLAIM_CONFLICT",
+          `Claiming delivery "${input.deliveryId}" failed with ${conflictKind}; refusing to create a research run.`,
+          {
+            retryable: false,
+            deliveryId: input.deliveryId,
+            sessionId: this.sessionId,
+            causeCode: info.code,
+            causeHttpStatus: info.httpStatus,
+            causeDetails: info.details,
+          },
+        )
+      }
+      throw err
+    }
+
+    if (
+      !claimedDelivery ||
+      claimedDelivery.deliveryStatus !== "claimed" ||
+      claimedDelivery.claimedBySessionId !== this.sessionId
+    ) {
+      throw new StudioUiBridgeError(
+        "DELIVERY_CLAIM_CONFLICT",
+        `Claim verification failed for delivery "${input.deliveryId}": expected deliveryStatus="claimed" and claimedBySessionId="${this.sessionId}".`,
+        {
+          retryable: false,
+          deliveryId: input.deliveryId,
+          sessionId: this.sessionId,
+          actualDeliveryStatus: claimedDelivery?.deliveryStatus ?? null,
+          actualClaimedBySessionId:
+            claimedDelivery?.claimedBySessionId ?? null,
+        },
+      )
+    }
+
+    // Step 3: Fail-closed Core run dedup check (never mask 503/5xx/network errors)
+    const existingRuns = await callDeliveryPreflight(
+      "runs.list",
+      input.deliveryId,
+      () => pc.runs.list({ deliveryId: input.deliveryId }),
+    )
     const completedRun = existingRuns.items.find(
       (r) => r.status === "completed",
     )
     if (completedRun) {
-      const inspectedRun = await pc.runs.inspect(completedRun.runId, {
-        includeEvents: true,
-      })
+      const inspectedRun = await callDeliveryPreflight(
+        "runs.inspect",
+        completedRun.runId,
+        () =>
+          pc.runs.inspect(completedRun.runId, {
+            includeEvents: true,
+          }),
+      )
       const reviewEvent = inspectedRun.events.find((e) => e.reviewId)
       const summary: HandledDeliverySummary = {
         deliveryId: input.deliveryId,
@@ -1261,7 +1789,7 @@ export class StudioPiAgentOrchestrator {
         draftId: null,
         candidateRef: null,
         reviewId: reviewEvent?.reviewId ?? null,
-        replyId: null,
+        replyId: claimedDelivery.replyId ?? null,
         authorizationId: null,
         observationIds: [],
         completedAt: completedRun.completedAt ?? new Date().toISOString(),
@@ -1273,6 +1801,9 @@ export class StudioPiAgentOrchestrator {
         commentId: input.commentId,
         runId: completedRun.runId,
         intent: input.intent,
+        claimedBySessionId: this.sessionId,
+        targetSessionId: claimedDelivery.targetSessionId ?? this.sessionId,
+        existingReplyId: claimedDelivery.replyId ?? null,
         observedSlices: input.observeSliceIndices ?? [],
         observationIds: [],
         observationPixelsTotal:
@@ -1281,7 +1812,7 @@ export class StudioPiAgentOrchestrator {
         candidateRef: null,
         reviewId: reviewEvent?.reviewId ?? null,
         review: null,
-        replyId: null,
+        replyId: claimedDelivery.replyId ?? null,
         authorizationId: null,
         verificationEvidence: null,
         coreReceiptPrechecks: [],
@@ -1291,33 +1822,7 @@ export class StudioPiAgentOrchestrator {
       }
     }
 
-    // 1. Claim delivery (if unclaimed) and create/attach Core ResearchRun
-    let alreadyClaimed = false
-    if (typeof pc.comments.inspectDelivery === "function") {
-      try {
-        const delInspected = await pc.comments.inspectDelivery(input.deliveryId)
-        if (
-          delInspected.delivery.deliveryStatus === "claimed" ||
-          delInspected.delivery.deliveryStatus === "replied"
-        ) {
-          alreadyClaimed = true
-        }
-      } catch {
-        // Ignore if unit mock doesn't implement inspectDelivery
-      }
-    }
-    if (!alreadyClaimed) {
-      try {
-        await pc.comments.claimDelivery({
-          deliveryId: input.deliveryId,
-          sessionId: this.sessionId,
-          idempotencyKey: `pi-claim-${input.deliveryId}`,
-        })
-      } catch {
-        // Already claimed by this session or test harness pre-claimed it
-      }
-    }
-
+    // Step 4: Create/attach Core ResearchRun (reachable only after verified claim + dedup)
     const inputRevisions = [
       {
         role: "volume" as const,
@@ -1801,6 +2306,9 @@ export class StudioPiAgentOrchestrator {
         commentId: input.commentId,
         runId,
         intent: input.intent,
+        claimedBySessionId: this.sessionId,
+        targetSessionId: claimedDelivery.targetSessionId ?? this.sessionId,
+        existingReplyId: replyId,
         observedSlices: observeSlices,
         observationIds,
         observationPixelsTotal: metricsAfter.observationPixelsTotal,

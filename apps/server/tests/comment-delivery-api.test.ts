@@ -1215,4 +1215,214 @@ describe("MS-37 End-to-End Comment Delivery Lifecycle — Concurrency, Reassignm
     },
     90_000,
   )
+
+  it(
+    "A1 defense-in-depth: rejects run.create bound to a cancelled or already-replied delivery with 409 REVISION_CONFLICT while preserving idempotent replay of prior runs",
+    async () => {
+      const wsDir = makeTempDir("ms-a1-core-guard-ws-")
+      const dataDir = makeTempDir("ms-a1-core-guard-data-")
+      const synth = synthesizeAnisotropicCase(dataDir)
+
+      const svc = await ensureWorkspaceService({
+        workspaceDir: wsDir,
+        workspaceId: "ws-a1-guard",
+        hostName: "a1-guard-host",
+        mode: "standalone",
+        port: 0,
+        persistentWorker: false,
+        allowedImportRoots: [dataDir],
+        initialCredentials: [
+          {
+            principal: {
+              actorId: "clinician-a1",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-a1-guard"],
+              allowedProjects: ["ws-a1-guard:*"],
+              permissions: FULL_PERMS,
+            },
+          },
+          {
+            principal: {
+              actorId: "agent-a1",
+              actorType: "agent",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-a1-guard"],
+              allowedProjects: ["proj-a1-guard"],
+              permissions: FULL_PERMS,
+            },
+          },
+        ],
+      })
+      if (!svc.isOwner) throw new Error("Expected owned workspace service.")
+      runningServices.push(svc)
+
+      const clinicianSdk = createClient({
+        baseUrl: svc.baseUrl,
+        token: svc.issuedCredentials[0].token,
+        workspaceId: "ws-a1-guard",
+        projectId: "proj-a1-guard",
+      })
+      const agentSdk = createClient({
+        baseUrl: svc.baseUrl,
+        token: svc.issuedCredentials[1].token,
+        workspaceId: "ws-a1-guard",
+        projectId: "proj-a1-guard",
+      })
+
+      await clinicianSdk.projects.create({
+        projectId: "proj-a1-guard",
+        name: "A1 Core Guard Study",
+        idempotencyKey: "k-a1-guard-proj",
+      })
+      const clinicianProj = clinicianSdk.projects.open("proj-a1-guard")
+      const agentProj = agentSdk.projects.open("proj-a1-guard")
+
+      const vol = await clinicianProj.nifti.importVolume({
+        source: { kind: "directory", path: dataDir, fileName: "ref_ct.nii.gz" },
+        volumeArtifactId: "vol-guard",
+        idempotencyKey: "k-guard-vol",
+      })
+      const seg = await clinicianProj.nifti.importMask({
+        referenceVolume: vol.volume,
+        source: { kind: "directory", path: synth.masksDir },
+        segments: [
+          { segmentId: "seg-tumor", label: "Tumor_1", fileName: "tumor1.nii.gz" },
+        ],
+        segmentationArtifactId: "seg-guard",
+        idempotencyKey: "k-guard-seg",
+      })
+
+      await clinicianProj.comments.create({
+        commentId: "cmt-guard-1",
+        volume: vol.volume,
+        target: seg.segmentation,
+        segmentId: "seg-tumor",
+        frameId: vol.regularGrid.spatial.frameId,
+        anchor: {
+          kind: "point",
+          pointLPS: voxelToLps(vol.regularGrid, 12, 12, 3),
+        },
+        message: "Guard test comment",
+        idempotencyKey: "k-guard-cmt",
+      })
+
+      // 1. Cancelled delivery -> run.create MUST fail with 409 REVISION_CONFLICT (DELIVERY_CANCELLED)
+      await clinicianProj.comments.send({
+        commentId: "cmt-guard-1",
+        intent: "ask",
+        grantId: "cgrant-guard-cancel",
+        deliveryId: "cdeliv-guard-cancel",
+        targetSessionId: "sess-guard-1",
+        idempotencyKey: "k-guard-send-cancel",
+      })
+      await clinicianProj.comments.cancelDelivery({
+        deliveryId: "cdeliv-guard-cancel",
+        reason: "Withdrawn before execution",
+        idempotencyKey: "k-guard-cancel",
+      })
+
+      await expect(
+        agentProj.runs.create({
+          runId: "run-guard-cancel-by-deliv",
+          title: "Should fail on cancelled deliveryId",
+          inputRevisions: [{ role: "volume", artifact: vol.volume }],
+          commentId: "cmt-guard-1",
+          deliveryId: "cdeliv-guard-cancel",
+          idempotencyKey: "k-run-guard-cancel-1",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 409,
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "DELIVERY_CANCELLED" }),
+      })
+
+      await expect(
+        agentProj.runs.create({
+          runId: "run-guard-cancel-by-grant",
+          title: "Should fail on cancelled commentGrantId",
+          inputRevisions: [{ role: "volume", artifact: vol.volume }],
+          commentId: "cmt-guard-1",
+          commentGrantId: "cgrant-guard-cancel",
+          idempotencyKey: "k-run-guard-cancel-2",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 409,
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "DELIVERY_CANCELLED" }),
+      })
+
+      // 2. Replied delivery -> new run.create MUST fail with 409 REVISION_CONFLICT (DELIVERY_ALREADY_REPLIED),
+      //    while idempotent replay of the original run.create MUST still succeed!
+      await clinicianProj.comments.send({
+        commentId: "cmt-guard-1",
+        intent: "ask",
+        grantId: "cgrant-guard-replied",
+        deliveryId: "cdeliv-guard-replied",
+        targetSessionId: "sess-guard-2",
+        idempotencyKey: "k-guard-send-replied",
+      })
+      await agentProj.comments.claimDelivery({
+        deliveryId: "cdeliv-guard-replied",
+        sessionId: "sess-guard-2",
+        idempotencyKey: "k-guard-claim-replied",
+      })
+
+      const origRunInput = {
+        runId: "run-guard-orig",
+        title: "Original valid run before reply",
+        inputRevisions: [{ role: "volume" as const, artifact: vol.volume }],
+        commentId: "cmt-guard-1",
+        deliveryId: "cdeliv-guard-replied",
+        idempotencyKey: "k-run-guard-orig",
+      }
+      const origRun = await agentProj.runs.create(origRunInput)
+      expect(origRun.replayed).toBe(false)
+
+      await agentProj.comments.reply({
+        commentId: "cmt-guard-1",
+        deliveryId: "cdeliv-guard-replied",
+        sessionId: "sess-guard-2",
+        message: "Completed check.",
+        idempotencyKey: "k-guard-reply",
+      })
+
+      // New run.create against replied delivery -> 409 DELIVERY_ALREADY_REPLIED
+      await expect(
+        agentProj.runs.create({
+          runId: "run-guard-after-reply-1",
+          title: "Should fail on replied deliveryId",
+          inputRevisions: [{ role: "volume", artifact: vol.volume }],
+          commentId: "cmt-guard-1",
+          deliveryId: "cdeliv-guard-replied",
+          idempotencyKey: "k-run-guard-after-reply-1",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 409,
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "DELIVERY_ALREADY_REPLIED" }),
+      })
+
+      await expect(
+        agentProj.runs.create({
+          runId: "run-guard-after-reply-2",
+          title: "Should fail on replied commentGrantId",
+          inputRevisions: [{ role: "volume", artifact: vol.volume }],
+          commentId: "cmt-guard-1",
+          commentGrantId: "cgrant-guard-replied",
+          idempotencyKey: "k-run-guard-after-reply-2",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 409,
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "DELIVERY_ALREADY_REPLIED" }),
+      })
+
+      // Exact idempotent replay of the original run.create STILL succeeds cleanly!
+      const replayedOrigRun = await agentProj.runs.create(origRunInput)
+      expect(replayedOrigRun.replayed).toBe(true)
+      expect(replayedOrigRun.run.runId).toBe("run-guard-orig")
+    },
+    60_000,
+  )
 })
