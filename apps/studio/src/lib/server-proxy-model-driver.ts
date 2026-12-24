@@ -299,7 +299,8 @@ function buildChatMessages(
   }
 
   const isFollowUpWithToolResults =
-    Array.isArray(request.toolResults) && request.toolResults.length > 0
+    (request.toolRounds !== undefined && request.toolRounds.length > 0) ||
+    (request.toolResults !== undefined && request.toolResults.length > 0)
 
   let attachedImagesToUserTurn = false
   let hasCurrentUserTurnInHistory = false
@@ -365,34 +366,60 @@ function buildChatMessages(
     }
   }
 
-  if (isFollowUpWithToolResults && request.toolResults) {
-    const assistantCalls =
-      request.assistantToolCalls && request.assistantToolCalls.length > 0
-        ? request.assistantToolCalls.map((call) => ({
-            id: call.callId,
-            name: call.name,
-            arguments: JSON.stringify(call.arguments),
-          }))
-        : request.toolResults.map((receipt) => ({
-            id: receipt.toolCallId,
-            name: receipt.toolName,
-            arguments: "{}",
-          }))
-    messages.push({
-      role: "assistant",
-      content: null,
-      toolCalls: assistantCalls,
-    })
-    for (const receipt of request.toolResults) {
+  if (isFollowUpWithToolResults) {
+    if (request.toolRounds && request.toolRounds.length > 0) {
+      for (const round of request.toolRounds) {
+        const assistantCalls = round.toolCalls.map((call) => ({
+          id: call.callId,
+          name: call.name,
+          arguments: JSON.stringify(call.arguments),
+        }))
+        messages.push({
+          role: "assistant",
+          content: round.assistantText ? round.assistantText : null,
+          toolCalls: assistantCalls,
+        })
+        for (const receipt of round.toolResults) {
+          messages.push({
+            role: "tool",
+            toolCallId: receipt.toolCallId,
+            toolName: receipt.toolName,
+            content:
+              typeof receipt.output === "string"
+                ? receipt.output
+                : JSON.stringify(receipt.output ?? {}),
+          })
+        }
+      }
+    } else if (request.toolResults) {
+      const assistantCalls =
+        request.assistantToolCalls && request.assistantToolCalls.length > 0
+          ? request.assistantToolCalls.map((call) => ({
+              id: call.callId,
+              name: call.name,
+              arguments: JSON.stringify(call.arguments),
+            }))
+          : request.toolResults.map((receipt) => ({
+              id: receipt.toolCallId,
+              name: receipt.toolName,
+              arguments: "{}",
+            }))
       messages.push({
-        role: "tool",
-        toolCallId: receipt.toolCallId,
-        toolName: receipt.toolName,
-        content:
-          typeof receipt.output === "string"
-            ? receipt.output
-            : JSON.stringify(receipt.output ?? {}),
+        role: "assistant",
+        content: null,
+        toolCalls: assistantCalls,
       })
+      for (const receipt of request.toolResults) {
+        messages.push({
+          role: "tool",
+          toolCallId: receipt.toolCallId,
+          toolName: receipt.toolName,
+          content:
+            typeof receipt.output === "string"
+              ? receipt.output
+              : JSON.stringify(receipt.output ?? {}),
+        })
+      }
     }
     if (toolResultImages.length > 0) {
       messages.push({
@@ -466,7 +493,8 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
         : this.#options.egressPolicy
 
     const isFollowUpWithToolResults =
-      Array.isArray(request.toolResults) && request.toolResults.length > 0
+      (Array.isArray(request.toolRounds) && request.toolRounds.length > 0) ||
+      (Array.isArray(request.toolResults) && request.toolResults.length > 0)
 
     const resolvedImages = this.#options.resolveImageAttachments
       ? await this.#options.resolveImageAttachments(request)
@@ -483,6 +511,12 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
       request.history.some((msg) => containsImageDataInValue(msg.contentText)) ||
       (request.toolResults?.some((receipt) =>
         containsImageDataInValue(receipt.output),
+      ) ??
+        false) ||
+      (request.toolRounds?.some((round) =>
+        round.toolResults.some((receipt) =>
+          containsImageDataInValue(receipt.output),
+        ),
       ) ??
         false)
 

@@ -250,12 +250,82 @@ export function MedicalMprViewport({
   const onActiveStrokeChangeRef = React.useRef(onActiveStrokeChange)
   onActiveStrokeChangeRef.current = onActiveStrokeChange
 
-  React.useEffect(() => {
-    if (activeStrokeRef.current && activeTool !== "brush" && activeTool !== "erase") {
+  const safeSetPointerCapture = (
+    el: HTMLCanvasElement | null,
+    pointerId: number,
+  ) => {
+    if (!el || typeof el.setPointerCapture !== "function") return
+    try {
+      el.setPointerCapture(pointerId)
+    } catch {
+      // Synthetic pointer events or detached elements reject setPointerCapture.
+    }
+  }
+
+  const safeReleasePointerCapture = (
+    el: HTMLCanvasElement | null,
+    pointerId: number,
+  ) => {
+    if (!el || typeof el.releasePointerCapture !== "function") return
+    try {
+      if (
+        typeof el.hasPointerCapture !== "function" ||
+        el.hasPointerCapture(pointerId)
+      ) {
+        el.releasePointerCapture(pointerId)
+      }
+    } catch {
+    }
+  }
+
+  const clearInterruptedPointerState = React.useCallback(() => {
+    if (activeStrokeRef.current) {
       activeStrokeRef.current = null
       onActiveStrokeChangeRef.current?.(false)
+      setActiveStrokeTick((t) => t + 1)
     }
-  }, [activeTool])
+    if (dragRef.current) {
+      dragRef.current = null
+    }
+  }, [])
+
+  React.useEffect(() => {
+    if (
+      activeStrokeRef.current &&
+      ((activeTool !== "brush" && activeTool !== "erase") ||
+        !canEdit ||
+        disableEditing ||
+        !selectedSegmentId)
+    ) {
+      clearInterruptedPointerState()
+    }
+  }, [activeTool, canEdit, disableEditing, selectedSegmentId, clearInterruptedPointerState])
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return
+    const handleWindowPointerEnd = (ev: PointerEvent) => {
+      const stroke = activeStrokeRef.current
+      if (stroke && stroke.pointerId === ev.pointerId) {
+        clearInterruptedPointerState()
+        return
+      }
+      const drag = dragRef.current
+      if (drag && drag.pointerId === ev.pointerId) {
+        dragRef.current = null
+      }
+    }
+    const handleWindowBlur = () => {
+      clearInterruptedPointerState()
+    }
+    window.addEventListener("pointerup", handleWindowPointerEnd)
+    window.addEventListener("pointercancel", handleWindowPointerEnd)
+    window.addEventListener("blur", handleWindowBlur)
+    return () => {
+      window.removeEventListener("pointerup", handleWindowPointerEnd)
+      window.removeEventListener("pointercancel", handleWindowPointerEnd)
+      window.removeEventListener("blur", handleWindowBlur)
+    }
+  }, [clearInterruptedPointerState])
 
   React.useEffect(() => {
     return () => {
@@ -1200,7 +1270,7 @@ export function MedicalMprViewport({
         startWW: windowWidth,
         startWL: windowLevel,
       }
-      event.currentTarget.setPointerCapture?.(event.pointerId)
+      safeSetPointerCapture(event.currentTarget, event.pointerId)
       return
     }
 
@@ -1217,7 +1287,7 @@ export function MedicalMprViewport({
         startWW: windowWidth,
         startWL: windowLevel,
       }
-      event.currentTarget.setPointerCapture?.(event.pointerId)
+      safeSetPointerCapture(event.currentTarget, event.pointerId)
       return
     }
 
@@ -1241,7 +1311,7 @@ export function MedicalMprViewport({
         startWW: windowWidth,
         startWL: windowLevel,
       }
-      event.currentTarget.setPointerCapture?.(event.pointerId)
+      safeSetPointerCapture(event.currentTarget, event.pointerId)
       return
     }
 
@@ -1262,7 +1332,7 @@ export function MedicalMprViewport({
         startWW: windowWidth,
         startWL: windowLevel,
       }
-      event.currentTarget.setPointerCapture?.(event.pointerId)
+      safeSetPointerCapture(event.currentTarget, event.pointerId)
       return
     }
 
@@ -1357,12 +1427,13 @@ export function MedicalMprViewport({
       }
       onActiveStrokeChange?.(true)
       setActiveStrokeTick((t) => t + 1)
-      event.currentTarget.setPointerCapture?.(event.pointerId)
+      safeSetPointerCapture(event.currentTarget, event.pointerId)
       return
     }
 
     if (!disableEditing && isContourTool(activeTool) && canEdit && selectedSegmentId) {
-      // Check if clicking near first vertex to close polygon
+      onManualInteractionStart?.("manual_draw")
+      onActiveStrokeChange?.(false)
       if (activeContourPoints.length >= 3) {
         const [firstX, firstY] = mapImagePixelToLocalPoint(
           activeContourPoints[0][0],
@@ -1458,7 +1529,7 @@ export function MedicalMprViewport({
       activeStrokeRef.current = null
       onActiveStrokeChange?.(false)
       setActiveStrokeTick((t) => t + 1)
-      event.currentTarget.releasePointerCapture?.(event.pointerId)
+      safeReleasePointerCapture(event.currentTarget, event.pointerId)
       onCommitStroke?.({
         plane,
         sliceIndex: stroke.sliceIndex,
@@ -1477,7 +1548,19 @@ export function MedicalMprViewport({
     const drag = dragRef.current
     if (drag && drag.pointerId === event.pointerId) {
       dragRef.current = null
-      event.currentTarget.releasePointerCapture?.(event.pointerId)
+      safeReleasePointerCapture(event.currentTarget, event.pointerId)
+    }
+  }
+
+  const handleLostPointerCapture = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = activeStrokeRef.current
+    if (stroke && stroke.pointerId === event.pointerId) {
+      clearInterruptedPointerState()
+      return
+    }
+    const drag = dragRef.current
+    if (drag && drag.pointerId === event.pointerId) {
+      dragRef.current = null
     }
   }
 
@@ -1587,6 +1670,7 @@ export function MedicalMprViewport({
         onPointerMove={handlePointerMove}
         onPointerUp={finalizePointer}
         onPointerCancel={finalizePointer}
+        onLostPointerCapture={handleLostPointerCapture}
         onPointerLeave={() => setHoverPixel(null)}
         onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}

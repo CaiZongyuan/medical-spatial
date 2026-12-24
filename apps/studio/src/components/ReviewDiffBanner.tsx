@@ -741,19 +741,23 @@ export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
           </span>
         </div>
 
-        {/* Verdict Reason Input + Verdict Action Bar */}
         {review.status === "pending" ? (
           <div className="flex flex-wrap items-center gap-1.5 font-sans">
-            <Input
-              type="text"
-              value={verdictReason}
-              onChange={(e) => setVerdictReason(e.target.value)}
-              disabled={busy}
-              aria-label="裁决备注或拒绝理由"
-              placeholder="输入批准备注或拒绝理由（提交失败时自动保留）…"
-              data-testid="review-verdict-reason-input"
-              className="h-7 min-w-[210px] flex-1 bg-background text-xs"
-            />
+            <span
+              data-agent-hidden=""
+              className="flex min-w-[210px] flex-1 items-center"
+            >
+              <Input
+                type="text"
+                value={verdictReason}
+                onChange={(e) => setVerdictReason(e.target.value)}
+                disabled={busy}
+                aria-label="裁决备注或拒绝理由"
+                placeholder="输入批准备注或拒绝理由（提交失败时自动保留）…"
+                data-testid="review-verdict-reason-input"
+                className="h-7 w-full bg-background text-xs"
+              />
+            </span>
             {item.isBaselineStale ? (
               <>
                 <Button

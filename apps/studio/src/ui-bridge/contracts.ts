@@ -46,6 +46,7 @@ export type StudioToolWorkflowGroup =
   | "review_run"
   | "case_ai"
   | "live_ui"
+  | "ui_control"
 
 export const STUDIO_PI_TASK_READ_TOOLS = [
   "observation.bundle",
@@ -75,6 +76,9 @@ export const STUDIO_PI_LIVE_UI_TOOLS = [
   "ui.viewerSnapshot",
   "ui.focusAnchor",
   "ui.getViewState",
+  "ui.snapshot",
+  "ui.query",
+  "ui.act",
 ] as const
 
 export const STUDIO_PI_STRICTLY_EXCLUDED_TOOLS = [

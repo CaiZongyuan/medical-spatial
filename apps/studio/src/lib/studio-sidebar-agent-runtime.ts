@@ -2,6 +2,7 @@ import {
   AgentSessionRuntime,
   ModelCatalogService,
   classifyEndpointHost,
+  redactSecrets,
   type AgentSessionEvent,
   type EgressAuthorizationPolicy,
   type HostIdentityPort,
@@ -11,6 +12,7 @@ import {
   type ModelRegistrationInput,
   type ModelTurnStreamEvent,
   type ThinkingLevel,
+  type ToolApprovalRecord,
   type TurnContentPart,
   type TurnReceipt,
 } from "@medical-spatial/agent-sdk"
@@ -38,6 +40,11 @@ export interface SidebarResolvedModelConfig {
   readonly registration: ModelRegistrationInput
   readonly target: ServerProxyProviderTarget
   readonly explicitMockEnabled: boolean
+}
+
+export interface SidebarSeedTurn {
+  readonly role: "user" | "assistant"
+  readonly text: string
 }
 
 function normalizeEndpointUrl(rawHostOrUrl: string | null | undefined): string | undefined {
@@ -176,13 +183,17 @@ export interface StudioSidebarTurnExecutionInput {
   readonly localProviders: readonly LlmLocalProviderSummary[]
   readonly viewContext: StudioPlatformViewContext
   readonly egressPolicy: EgressAuthorizationPolicy
+  readonly modelPixelAccessAuthorized?: boolean
   readonly systemPrompt: string
   readonly promptText: string
   readonly initialImages: readonly AgentChatImageAttachment[]
-  readonly getToolCapturedImages: () => readonly AgentChatImageAttachment[]
+  readonly consumeToolCapturedImages: () => readonly AgentChatImageAttachment[]
   readonly tools: readonly HostToolDefinition[]
   readonly storage: StudioAgentSessionStorage
   readonly existingSessionId: string | null
+  readonly seedHistory?: readonly SidebarSeedTurn[]
+  readonly seedCompactedSummary?: string | null
+  readonly maxToolRounds?: number
   readonly fetchImpl?: typeof globalThis.fetch
   readonly signal?: AbortSignal
   readonly onStreamEvent?: (event: ModelTurnStreamEvent) => void
@@ -192,6 +203,7 @@ export interface StudioSidebarTurnExecutionInput {
 export interface StudioSidebarTurnExecutionOutput {
   readonly sessionId: string
   readonly receipt: TurnReceipt
+  readonly pendingApproval: ToolApprovalRecord | null
 }
 
 function imageAttachmentsToTurnParts(
@@ -205,9 +217,21 @@ function imageAttachmentsToTurnParts(
   }))
 }
 
-export async function runStudioSidebarAgentTurn(
-  input: StudioSidebarTurnExecutionInput,
-): Promise<StudioSidebarTurnExecutionOutput> {
+function buildSidebarRuntimeBundle(input: {
+  readonly connection: StudioConnectionConfig
+  readonly agentSettings: StudioAgentSettings
+  readonly localProviders: readonly LlmLocalProviderSummary[]
+  readonly viewContext: StudioPlatformViewContext
+  readonly egressPolicy: EgressAuthorizationPolicy
+  readonly modelPixelAccessAuthorized?: boolean
+  readonly systemPrompt: string
+  readonly initialImages: readonly AgentChatImageAttachment[]
+  readonly consumeToolCapturedImages: () => readonly AgentChatImageAttachment[]
+  readonly tools: readonly HostToolDefinition[]
+  readonly storage: StudioAgentSessionStorage
+  readonly fetchImpl?: typeof globalThis.fetch
+  readonly onRuntimeEvent?: (event: AgentSessionEvent) => void
+}) {
   const resolved = resolveSidebarModelConfig(
     input.agentSettings,
     input.localProviders,
@@ -249,6 +273,8 @@ export async function runStudioSidebarAgentTurn(
       | null
     const volumeRevisionLabel = study?.volumeRefLabel || study?.volumeRef
     const segRevisionLabel = study?.segmentationRefLabel || study?.segmentationRef
+    const pixelAccess =
+      input.modelPixelAccessAuthorized ?? study?.modelPixelAccessAuthorized
     return {
       workspaceId: input.viewContext.workspaceId || "default",
       principalId: "studio-sidebar-operator",
@@ -261,6 +287,9 @@ export async function runStudioSidebarAgentTurn(
       domainAttributes: {
         projectId: input.viewContext.activeProjectId ?? "workspace",
         activeView: input.viewContext.activeView,
+        ...(pixelAccess !== undefined
+          ? { modelPixelAccessAuthorized: pixelAccess }
+          : {}),
       },
     }
   }
@@ -297,7 +326,7 @@ export async function runStudioSidebarAgentTurn(
     fetchImpl: input.fetchImpl,
     buildSystemPrompt: () => input.systemPrompt,
     resolveImageAttachments: () => input.initialImages,
-    resolveToolResultImages: () => input.getToolCapturedImages(),
+    resolveToolResultImages: () => input.consumeToolCapturedImages(),
   })
 
   const runtime = new AgentSessionRuntime({
@@ -308,6 +337,57 @@ export async function runStudioSidebarAgentTurn(
     driver,
     egressPolicy: input.egressPolicy,
   })
+
+  return { resolved, runtime }
+}
+
+export async function dismissSidebarPendingApprovals(
+  storage: StudioAgentSessionStorage,
+  sessionId: string,
+  reason = "resolved_in_sidebar_ui",
+): Promise<void> {
+  const loaded = await storage.loadSession(sessionId)
+  if (!loaded) return
+  let changed = false
+  const now = new Date().toISOString()
+  for (const item of loaded.pendingApprovals) {
+    if (item.status === "pending") {
+      item.status = "denied"
+      item.decidedBy = "studio-sidebar-operator"
+      item.decidedAt = now
+      item.reason = reason
+      changed = true
+    }
+  }
+  if (loaded.status === "awaiting_tool_approval") {
+    loaded.status = "idle"
+    changed = true
+  }
+  if (changed) {
+    loaded.updatedAt = now
+    await storage.saveSession(loaded)
+  }
+}
+
+export async function compactSidebarRuntimeSession(
+  storage: StudioAgentSessionStorage,
+  sessionId: string,
+  summaryText: string,
+  keepRecentMessages = 2,
+): Promise<void> {
+  const loaded = await storage.loadSession(sessionId)
+  if (!loaded || loaded.activeMessages.length <= keepRecentMessages) return
+  loaded.activeMessages = loaded.activeMessages.slice(-keepRecentMessages)
+  loaded.latestCompactionSummary = redactSecrets(summaryText)
+  loaded.compactionCount += 1
+  loaded.updatedAt = new Date().toISOString()
+  await storage.saveSession(loaded)
+}
+
+export async function runStudioSidebarAgentTurn(
+  input: StudioSidebarTurnExecutionInput,
+): Promise<StudioSidebarTurnExecutionOutput> {
+  const { resolved, runtime } = buildSidebarRuntimeBundle(input)
 
   let sessionId = input.existingSessionId
   const existing = sessionId ? await input.storage.loadSession(sessionId) : null
@@ -328,7 +408,41 @@ export async function runStudioSidebarAgentTurn(
       thinkingMode: input.agentSettings.thinkingMode,
     })
     sessionId = created.sessionId
+
+    if (
+      (input.seedHistory && input.seedHistory.length > 0) ||
+      input.seedCompactedSummary
+    ) {
+      const loaded = await input.storage.loadSession(sessionId)
+      if (loaded && loaded.activeMessages.length === 0) {
+        const now = new Date().toISOString()
+        if (input.seedCompactedSummary) {
+          loaded.latestCompactionSummary = redactSecrets(input.seedCompactedSummary)
+        }
+        for (let i = 0; i < (input.seedHistory?.length ?? 0); i += 1) {
+          const item = input.seedHistory![i]!
+          const cleaned = redactSecrets(item.text)
+          if (!cleaned) continue
+          loaded.activeMessages.push({
+            turnId: `seed-${i + 1}`,
+            role: item.role,
+            contentText: cleaned,
+            estimatedTokens: Math.max(1, Math.ceil(cleaned.length / 4)),
+            authorizationEpoch: loaded.scope.authorizationEpoch,
+            createdAt: now,
+          })
+        }
+        await input.storage.saveSession(loaded)
+      }
+    }
   } else {
+    if (existing.status === "awaiting_tool_approval") {
+      await dismissSidebarPendingApprovals(
+        input.storage,
+        existing.sessionId,
+        "superseded_by_new_user_turn",
+      )
+    }
     await runtime.selectModel(existing.sessionId, {
       providerId: resolved.registration.providerId,
       modelId: resolved.registration.modelId,
@@ -345,9 +459,19 @@ export async function runStudioSidebarAgentTurn(
 
   const receipt = await runtime.submitTurn(sessionId, {
     parts,
+    maxToolRounds: input.maxToolRounds ?? 6,
     signal: input.signal,
     onStreamEvent: input.onStreamEvent,
   })
 
-  return { sessionId, receipt }
+  let pendingApproval: ToolApprovalRecord | null = null
+  if (receipt.status === "awaiting_tool_approval" && receipt.pendingApprovalId) {
+    const updatedSession = await input.storage.loadSession(sessionId)
+    pendingApproval =
+      updatedSession?.pendingApprovals.find(
+        (item) => item.approvalId === receipt.pendingApprovalId,
+      ) ?? null
+  }
+
+  return { sessionId, receipt, pendingApproval }
 }

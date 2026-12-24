@@ -7,6 +7,12 @@ import type { MprOverlayRenderMode } from "@/components/MedicalMprViewport"
 import type { SurfaceRenderStyle } from "@medical-spatial/imaging/surface-viewport"
 import type { MprPlane, StudioToolId } from "@/lib/studio-mpr-geometry"
 import type { StudioView } from "@/lib/studio-types"
+import {
+  extractElementAccessibleLabel,
+  getStudioUiSdkAgent,
+  isElementDisabledForAgent,
+  isElementHiddenFromAgent,
+} from "@/ui-bridge/ui-sdk-agent"
 
 export type StudyHangingLayout = "2x2" | "1+2" | "refine" | "3d-full" | "focus"
 export type StudyInspectorTabId = "layers" | "analysis" | "review" | "drafts"
@@ -92,6 +98,7 @@ export interface StudioPlatformViewContext {
     readonly loadedMeshCount: number
     readonly pendingReviewCount: number
     readonly spacingMm: readonly [number, number, number]
+    readonly modelPixelAccessAuthorized?: boolean
   } | null
 }
 
@@ -141,7 +148,7 @@ export type StudioAgentUiCommand =
   | { readonly type: "trigger-undo" }
   | { readonly type: "trigger-redo" }
   // Generic DOM/UI Control Click (ClinMesh ui_act parity)
-  | { readonly type: "click-ui-control"; readonly testId?: string; readonly labelQuery?: string }
+  | { readonly type: "click-ui-control"; readonly ref?: string; readonly testId?: string; readonly labelQuery?: string }
 
 export interface StudioUiCommandExecutionResult {
   readonly ok: boolean
@@ -205,26 +212,10 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
   let idx = 0
   for (const el of nodes) {
     if (out.length >= maxItems) break
-    if (
-      el.closest("[data-agent-hidden]") ||
-      el.closest("[data-agent-secret]") ||
-      el.closest('[aria-hidden="true"]') ||
-      el.closest("[inert]") ||
-      el.closest(".hidden")
-    ) {
+    if (isElementHiddenFromAgent(el)) {
       continue
     }
-    const style = window.getComputedStyle(el)
-    if (style.display === "none" || style.visibility === "hidden") continue
-    const label = (
-      el.getAttribute("aria-label") ||
-      el.getAttribute("title") ||
-      el.textContent ||
-      el.getAttribute("data-testid") ||
-      ""
-    )
-      .replace(/\s+/g, " ")
-      .trim()
+    const label = extractElementAccessibleLabel(el)
     if (!label) continue
     idx += 1
     const testId = el.getAttribute("data-testid") ?? undefined
@@ -237,7 +228,7 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
       role: el.getAttribute("role") ?? el.tagName.toLowerCase(),
       label: label.slice(0, 64),
       ...(testId ? { testId } : {}),
-      disabled: (el as HTMLButtonElement).disabled === true,
+      disabled: isElementDisabledForAgent(el),
       ...(pressedAttr === "true" || pressedAttr === "false"
         ? { pressed: pressedAttr === "true" }
         : {}),
@@ -249,6 +240,7 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
 
 export function clickDiscoveredUiControl(
   query: {
+    readonly ref?: string
     readonly testId?: string
     readonly labelQuery?: string
   },
@@ -256,80 +248,17 @@ export function clickDiscoveredUiControl(
     readonly allowConfirmed?: (confirmMessage: string) => boolean
   },
 ): StudioUiCommandExecutionResult {
-  if (typeof document === "undefined") {
-    return { ok: false, summary: "DOM 不可用" }
+  const res = getStudioUiSdkAgent().clickControlSync(query, options)
+  return {
+    ok: res.ok,
+    summary: res.summary,
+    ...(res.highlightTarget !== undefined
+      ? { highlightTarget: res.highlightTarget }
+      : {}),
+    ...(res.highlightLabel !== undefined
+      ? { highlightLabel: res.highlightLabel }
+      : {}),
   }
-  const tryClickSafe = (
-    el: HTMLElement,
-    fallbackLabel: string,
-    summaryPrefix: string,
-  ): StudioUiCommandExecutionResult => {
-    if (
-      el.closest("[data-agent-hidden]") ||
-      el.closest("[data-agent-secret]") ||
-      el.closest('[aria-hidden="true"]') ||
-      el.closest("[inert]")
-    ) {
-      return {
-        ok: false,
-        summary: `该控件受人工权限保护（data-agent-hidden），禁止通过 DOM 触发`,
-      }
-    }
-    const confirmHost = el.closest<HTMLElement>("[data-agent-confirm]")
-    if (confirmHost) {
-      const confirmMsg =
-        confirmHost.getAttribute("data-agent-confirm")?.trim() || fallbackLabel
-      if (!options?.allowConfirmed || !options.allowConfirmed(confirmMsg)) {
-        return {
-          ok: false,
-          summary: `需要人工确认：「${confirmMsg}」`,
-        }
-      }
-    }
-    el.click()
-    const lbl = (el.getAttribute("aria-label") || el.textContent || fallbackLabel)
-      .trim()
-      .slice(0, 32)
-    return {
-      ok: true,
-      summary: summaryPrefix,
-      highlightTarget: el,
-      highlightLabel: lbl,
-    }
-  }
-
-  if (query.testId) {
-    const el = document.querySelector<HTMLElement>(
-      `[data-testid="${CSS.escape(query.testId)}"]`,
-    )
-    if (el) {
-      return tryClickSafe(el, query.testId, `已点击控件 [${query.testId}]`)
-    }
-  }
-  if (query.labelQuery) {
-    const q = query.labelQuery.trim().toLowerCase()
-    const main = document.querySelector("main") ?? document.body
-    const nodes = main.querySelectorAll<HTMLElement>('button, [role="tab"], [role="button"]')
-    for (const el of nodes) {
-      if (
-        el.closest("[data-agent-hidden]") ||
-        el.closest("[data-agent-secret]") ||
-        el.closest(".hidden")
-      ) {
-        continue
-      }
-      const text = `${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("title") ?? ""} ${el.textContent ?? ""}`
-        .toLowerCase()
-        .trim()
-      if (text.includes(q)) {
-        const lbl = (el.getAttribute("aria-label") || el.textContent || query.labelQuery)
-          .trim()
-          .slice(0, 32)
-        return tryClickSafe(el, lbl, `已操作界面控件「${lbl}」`)
-      }
-    }
-  }
-  return { ok: false, summary: `未找到匹配的可见控件（${query.testId ?? query.labelQuery ?? ""}）` }
 }
 
 export function buildScopeKey(ctx: StudioPlatformViewContext): string {
@@ -729,10 +658,11 @@ export const STUDIO_PLATFORM_TOOL_DEFINITIONS: ReadonlyArray<{
     name: "ui_click_control",
     domain: "ui-bridge",
     requiresApproval: false,
-    description: "直接操作当前页面上任意可见的交互按钮/标签页（按 testId 或中文标签模糊匹配）",
+    description: "直接操作当前页面上可见的交互控件（优先按 UI SDK ref，其次 testId 或明确标签）",
     parameters: {
       type: "object",
       properties: {
+        ref: { type: "string", description: "UI SDK 组件 ref（由 ui_snapshot / ui_query 返回）" },
         testId: { type: "string" },
         labelQuery: { type: "string" },
       },

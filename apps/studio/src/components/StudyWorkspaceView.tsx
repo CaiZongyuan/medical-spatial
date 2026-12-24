@@ -77,12 +77,12 @@ import {
   type ViewportSegmentLayer,
 } from "@/components/MedicalMprViewport"
 import {
-  clickDiscoveredUiControl,
   type InspectedSliceResult,
   type StudioAgentBridgeController,
   type StudioPlatformViewContext,
   type StudyHangingLayout,
 } from "@/lib/studio-agent-orchestration"
+import { getStudioUiSdkAgent } from "@/ui-bridge/ui-sdk-agent"
 import {
   LocalAiSegmentationSheet,
   type LocalAiActiveJobSummary,
@@ -982,7 +982,7 @@ export function StudyWorkspaceView({
     React.useCallback(() => collabController.getState(), [collabController]),
   )
 
-  // Register live view session with Core on mount and disconnect cleanly on unmount / study switch
+  // Register live view session with Core on mount, send periodic heartbeats, and disconnect cleanly on unmount
   React.useEffect(() => {
     if (isReadOnly) return
     const projectClient = client.projects.open(study.projectId, { workspaceId })
@@ -995,12 +995,30 @@ export function StudyWorkspaceView({
       .catch(() => {
         // Non-fatal in offline/mock harnesses that do not mount /v1/view-sessions/*
       })
+    const heartbeatTimer = window.setInterval(() => {
+      const uv = collabController.getState().userView
+      const vpId =
+        uv.plane === "coronal"
+          ? "coronal"
+          : uv.plane === "sagittal"
+            ? "sagittal"
+            : "main-axial"
+      const snapshot = collabController.buildCurrentSnapshot(vpId)
+      void projectClient.viewSessions
+        .heartbeat(viewSessionId, {
+          studyId: study.volumeRef.id,
+          activeViewportId: vpId,
+          snapshot,
+        })
+        .catch(() => {})
+    }, 15_000)
     return () => {
+      window.clearInterval(heartbeatTimer)
       void projectClient.viewSessions
         .disconnect(viewSessionId, { reason: "study_switched" })
         .catch(() => {})
     }
-  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, isReadOnly])
+  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, isReadOnly, collabController])
 
   // Expose live controller bridge for MS-44 Agent Presence & Playwright E2E verification
   React.useEffect(() => {
@@ -1989,6 +2007,54 @@ export function StudyWorkspaceView({
     }
   }
 
+  const activePlaneRef = React.useRef<MprPlane>(activePlane)
+  activePlaneRef.current = activePlane
+  const windowWidthRef = React.useRef<number>(windowWidth)
+  windowWidthRef.current = windowWidth
+  const windowLevelRef = React.useRef<number>(windowLevel)
+  windowLevelRef.current = windowLevel
+  const zoomRef = React.useRef<number>(zoom)
+  zoomRef.current = zoom
+  const panRef = React.useRef<[number, number]>(pan)
+  panRef.current = pan
+
+  const handleViewportZoomChange = React.useCallback(
+    (nextZoom: number) => {
+      zoomRef.current = nextZoom
+      setZoom(nextZoom)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
+    },
+    [collabController],
+  )
+
+  const handleViewportPanChange = React.useCallback(
+    (nextPan: [number, number]) => {
+      panRef.current = nextPan
+      setPan(nextPan)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_pan", {
+        panPx: [nextPan[0], nextPan[1]],
+      })
+    },
+    [collabController],
+  )
+
+  const handleViewportWindowLevelChange = React.useCallback(
+    (w: number, l: number) => {
+      windowWidthRef.current = w
+      windowLevelRef.current = l
+      setWindowWidth(w)
+      setWindowLevel(l)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_wl", {
+        windowWidth: w,
+        windowLevel: l,
+      })
+    },
+    [collabController],
+  )
+
   // Global Study keyboard shortcuts (safe under rapid repeated presses!)
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -2052,14 +2118,16 @@ export function StudyWorkspaceView({
         setBrushRadiusMm((r) => Math.min(50, Math.round((r + 1) * 10) / 10))
       } else if (key === "+" || key === "=") {
         event.preventDefault()
-        setZoom((z) => Math.min(8, Math.round(z * 1.25 * 100) / 100))
+        const nextZ = Math.min(8, Math.round(zoomRef.current * 1.25 * 100) / 100)
+        handleViewportZoomChange(nextZ)
       } else if (key === "-") {
         event.preventDefault()
-        setZoom((z) => Math.max(0.25, Math.round(z * 0.8 * 100) / 100))
+        const nextZ = Math.max(0.25, Math.round(zoomRef.current * 0.8 * 100) / 100)
+        handleViewportZoomChange(nextZ)
       } else if (key === "0") {
         event.preventDefault()
-        setZoom(1)
-        setPan([0, 0])
+        handleViewportZoomChange(1)
+        handleViewportPanChange([0, 0])
       } else if (key === "ArrowUp" || key === "PageUp") {
         event.preventDefault()
         stepPlaneSlice(activePlane, 1)
@@ -2088,6 +2156,8 @@ export function StudyWorkspaceView({
     activeTool,
     activeContourPoints.length,
     commitActiveContourPoints,
+    handleViewportZoomChange,
+    handleViewportPanChange,
   ])
 
   // MS-46 AC1/AC2: Hold-Space baseline peek, changed-slice stepping & side-by-side keyboard toggle
@@ -3017,39 +3087,6 @@ export function StudyWorkspaceView({
     sideBySideBaselineOverlaySpec !== null &&
     sideBySideCandidateOverlaySpec !== null
 
-  const handleViewportZoomChange = React.useCallback(
-    (nextZoom: number) => {
-      setZoom(nextZoom)
-      setViewportRevision((r) => r + 1)
-      collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
-    },
-    [collabController],
-  )
-
-  const handleViewportPanChange = React.useCallback(
-    (nextPan: [number, number]) => {
-      setPan(nextPan)
-      setViewportRevision((r) => r + 1)
-      collabController.handleManualUserInteraction("manual_pan", {
-        panPx: [nextPan[0], nextPan[1]],
-      })
-    },
-    [collabController],
-  )
-
-  const handleViewportWindowLevelChange = React.useCallback(
-    (w: number, l: number) => {
-      setWindowWidth(w)
-      setWindowLevel(l)
-      setViewportRevision((r) => r + 1)
-      collabController.handleManualUserInteraction("manual_wl", {
-        windowWidth: w,
-        windowLevel: l,
-      })
-    },
-    [collabController],
-  )
-
   const computing = React.useRef(false)
   React.useLayoutEffect(() => {
     if (!operationRef) return
@@ -3166,6 +3203,9 @@ export function StudyWorkspaceView({
       loadedMeshCount: spatialState.meshes.length,
       pendingReviewCount: commentReviewState.pendingReviewCount,
       spacingMm: study.spacingMm,
+      modelPixelAccessAuthorized:
+        allowModelPixelAccess ||
+        collabState.activeShareGrant?.modelPixelAccessAuthorized === true,
     })
   }, [
     onPublishPlatformStudyContext,
@@ -3198,18 +3238,10 @@ export function StudyWorkspaceView({
     activeSeg,
     spatialState.meshes.length,
     commentReviewState.pendingReviewCount,
+    allowModelPixelAccess,
+    collabState.activeShareGrant?.modelPixelAccessAuthorized,
   ])
 
-  const activePlaneRef = React.useRef<MprPlane>(activePlane)
-  activePlaneRef.current = activePlane
-  const windowWidthRef = React.useRef<number>(windowWidth)
-  windowWidthRef.current = windowWidth
-  const windowLevelRef = React.useRef<number>(windowLevel)
-  windowLevelRef.current = windowLevel
-  const zoomRef = React.useRef<number>(zoom)
-  zoomRef.current = zoom
-  const panRef = React.useRef<[number, number]>(pan)
-  panRef.current = pan
   const agentObservationSeqRef = React.useRef(0)
 
   const viewportIdForPlane = (plane: MprPlane): string =>
@@ -3290,6 +3322,9 @@ export function StudyWorkspaceView({
         return dataUrl.startsWith("data:image/") ? dataUrl : null
       } catch {
         return null
+      } finally {
+        off.width = 0
+        off.height = 0
       }
     },
     [volumeStore, study.regularGrid, showOverlay, displayedSegRef, segmentLayers],
@@ -3368,11 +3403,13 @@ export function StudyWorkspaceView({
           plane: targetPlane,
           sliceIndex: targetIdx,
           sliceCount: desc.sliceCount,
+          targetVoxel,
           worldLPS: targetWorldLPS,
           windowWidth: targetWW,
           windowLevel: targetWL,
           appliedToViewport: obsResult.applied,
           deferred: !obsResult.applied && obsResult.reason === "ACTIVE_STROKE_PROTECTED",
+          rejectedReason: obsResult.applied ? null : obsResult.reason,
         }
       }
 
@@ -3381,11 +3418,58 @@ export function StudyWorkspaceView({
           plane: targetPlane,
           sliceIndex: targetIdx,
           sliceCount: desc.sliceCount,
+          targetVoxel,
           worldLPS: targetWorldLPS,
           windowWidth: targetWW,
           windowLevel: targetWL,
           appliedToViewport: true,
           deferred: false,
+          rejectedReason: null,
+        }
+      }
+
+      if (obsResult.reason !== "INDEPENDENT_MODE") {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: false,
+          deferred: obsResult.reason === "ACTIVE_STROKE_PROTECTED",
+          rejectedReason: obsResult.reason,
+        }
+      }
+
+      const collabSnapshot = collabController.getState()
+      if (!collabSnapshot.sessionConnected) {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: false,
+          deferred: false,
+          rejectedReason: "SESSION_DISCONNECTED" as const,
+        }
+      }
+      if (collabSnapshot.authorizationBadge === "manual_takeover") {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: false,
+          deferred: false,
+          rejectedReason: "MANUAL_TAKEOVER_ACTIVE" as const,
         }
       }
 
@@ -3409,11 +3493,16 @@ export function StudyWorkspaceView({
         plane: targetPlane,
         sliceIndex: targetIdx,
         sliceCount: desc.sliceCount,
+        targetVoxel,
         worldLPS: targetWorldLPS,
         windowWidth: targetWW,
         windowLevel: targetWL,
         appliedToViewport: focusRes.status === "focused",
         deferred: focusRes.status === "deferred_during_stroke",
+        rejectedReason:
+          focusRes.status === "focused" || focusRes.status === "deferred_during_stroke"
+            ? null
+            : focusRes.status,
       }
     },
     [
@@ -3578,16 +3667,41 @@ export function StudyWorkspaceView({
         windowLevel: wl.level,
         showOverlay: params.showOverlay,
       })
+      const liveCanvasMatchesTarget =
+        routed.appliedToViewport ||
+        (routed.plane === activePlaneRef.current &&
+          routed.sliceIndex ===
+            getSliceIndexForPlane(crosshairVoxelRef.current, routed.plane) &&
+          Math.round(wl.width) === Math.round(windowWidthRef.current) &&
+          Math.round(wl.level) === Math.round(windowLevelRef.current))
       const dataUrl =
         offscreenDataUrl ??
-        captureRenderedViewportPng({
-          plane: routed.plane,
-          sliceIndex: routed.sliceIndex,
-          sliceCount: desc.sliceCount,
-          windowWidth: wl.width,
-          windowLevel: wl.level,
-        })
+        (liveCanvasMatchesTarget
+          ? captureRenderedViewportPng({
+              plane: routed.plane,
+              sliceIndex: routed.sliceIndex,
+              sliceCount: desc.sliceCount,
+              windowWidth: wl.width,
+              windowLevel: wl.level,
+            })
+          : null)
       if (!dataUrl) return null
+
+      let targetHu: number | null = null
+      const huSlice = volumeStore.extractPlaneHu(routed.plane, routed.sliceIndex)
+      if (huSlice) {
+        const px = voxelToPlanePixel(
+          study.regularGrid,
+          routed.plane,
+          routed.targetVoxel,
+        )
+        const u = Math.max(0, Math.min(desc.width - 1, Math.round(px[0])))
+        const v = Math.max(0, Math.min(desc.height - 1, Math.round(px[1])))
+        const rawHu = huSlice[v * desc.width + u]
+        if (typeof rawHu === "number" && Number.isFinite(rawHu)) {
+          targetHu = Math.round(rawHu)
+        }
+      }
 
       const planeZh =
         routed.plane === "axial"
@@ -3604,7 +3718,7 @@ export function StudyWorkspaceView({
         windowWidth: wl.width,
         windowLevel: wl.level,
         crosshairLPS: routed.worldLPS,
-        huAtCrosshair: crosshairHu !== null ? Math.round(crosshairHu) : null,
+        huAtCrosshair: targetHu,
         caption,
       }
     },
@@ -3615,7 +3729,7 @@ export function StudyWorkspaceView({
       waitForCanvasRender,
       renderOffscreenSlicePng,
       captureRenderedViewportPng,
-      crosshairHu,
+      volumeStore,
     ],
   )
 
@@ -3699,6 +3813,12 @@ export function StudyWorkspaceView({
               mode: "navigate",
               plane: cmd.plane,
             })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝切换至 ${cmd.plane} 切面（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
               summary: routed.deferred
@@ -3735,6 +3855,12 @@ export function StudyWorkspaceView({
               mode: "navigate",
               zoom: clamped,
             })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝缩放操作（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
               summary: routed.deferred
@@ -3754,6 +3880,12 @@ export function StudyWorkspaceView({
               windowWidth: STUDIO_WINDOW_PRESETS[0].width,
               windowLevel: STUDIO_WINDOW_PRESETS[0].level,
             })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝重置视图（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
               summary: routed.deferred
@@ -3772,6 +3904,12 @@ export function StudyWorkspaceView({
               plane: targetPlane,
               sliceIndex: cmd.sliceIndex,
             })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝跳转至 ${targetPlane} 第 ${routed.sliceIndex + 1} 层（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
               summary: routed.deferred
@@ -3791,6 +3929,12 @@ export function StudyWorkspaceView({
               plane: targetPlane,
               sliceIndex: currentIdx + cmd.delta,
             })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝步进切层（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
               summary: routed.deferred
@@ -3808,6 +3952,12 @@ export function StudyWorkspaceView({
               windowWidth: cmd.width,
               windowLevel: cmd.level,
             })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝调整窗宽窗位（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
               summary: routed.deferred
@@ -3878,6 +4028,12 @@ export function StudyWorkspaceView({
                 sliceIndex: vox[2],
                 worldLPS: centerLPS,
               })
+              if (routed.rejectedReason && !routed.deferred) {
+                return {
+                  ok: false,
+                  summary: `视口协同拒绝定位结构「${segLabel}」（${routed.rejectedReason}）`,
+                }
+              }
               deferred = routed.deferred
             }
             if (cmd.enterFocus && !deferred) {
@@ -4068,7 +4224,7 @@ export function StudyWorkspaceView({
             }
           }
           case "click-ui-control":
-            return clickDiscoveredUiControl(cmd)
+            return getStudioUiSdkAgent().clickControlSync(cmd)
           default:
             return { ok: false, summary: `当前阅片工作区未处理命令 ${cmd.type}` }
         }
@@ -5145,8 +5301,7 @@ export function StudyWorkspaceView({
                   type="button"
                   data-testid={`wl-preset-${preset.id}`}
                   onClick={() => {
-                    setWindowWidth(preset.width)
-                    setWindowLevel(preset.level)
+                    handleViewportWindowLevelChange(preset.width, preset.level)
                   }}
                   className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
                     activePresetId === preset.id
@@ -5192,7 +5347,9 @@ export function StudyWorkspaceView({
                 <button
                   type="button"
                   onClick={() =>
-                    setZoom((z) => Math.max(0.25, Math.round(z * 0.8 * 100) / 100))
+                    handleViewportZoomChange(
+                      Math.max(0.25, Math.round(zoomRef.current * 0.8 * 100) / 100),
+                    )
                   }
                   data-testid="zoom-out-btn"
                   title="缩小 (-)"
@@ -5206,7 +5363,9 @@ export function StudyWorkspaceView({
                 <button
                   type="button"
                   onClick={() =>
-                    setZoom((z) => Math.min(8, Math.round(z * 1.25 * 100) / 100))
+                    handleViewportZoomChange(
+                      Math.min(8, Math.round(zoomRef.current * 1.25 * 100) / 100),
+                    )
                   }
                   data-testid="zoom-in-btn"
                   title="放大 (+)"
@@ -5220,8 +5379,8 @@ export function StudyWorkspaceView({
                   title="重置视图 (0)"
                   data-testid="view-reset-btn"
                   onClick={() => {
-                    setZoom(1)
-                    setPan([0, 0])
+                    handleViewportZoomChange(1)
+                    handleViewportPanChange([0, 0])
                   }}
                   className="rounded p-1 hover:bg-white/10 hover:text-white"
                 >
@@ -5591,43 +5750,55 @@ export function StudyWorkspaceView({
               piAuthorizationEpochRef.current = nextEpoch
             }}
             liveUiAdapter={{
-              getBinding: () => ({
-                connected: collabState.sessionConnected,
-                sessionId: viewSessionId,
-                workspaceId,
-                projectId: study.projectId,
-                authorizationEpoch: piAuthorizationEpochRef.current,
-                activeViewportId: "axial",
-                isUserDrawing: collabController.getState().isActivelyDrawing,
-              }),
-              getViewState: () => ({
-                sessionId: viewSessionId,
-                workspaceId,
-                projectId: study.projectId,
-                activeViewportId: "axial",
-                plane: "axial",
-                sliceIndex: crosshairVoxel[2],
-                windowWidth,
-                windowLevel,
-                crosshairVoxel,
-                viewportRevision: collabState.userView.viewportRevision,
-                followModeActive: collabState.mode === "following",
-              }),
-              captureViewerSnapshot: () => ({
-                sessionId: viewSessionId,
-                workspaceId,
-                projectId: study.projectId,
-                viewportId: "axial",
-                viewportRevision: collabState.userView.viewportRevision,
-                plane: "axial",
-                sliceIndex: crosshairVoxel[2],
-                windowWidth,
-                windowLevel,
-                pixelWidth: study.dimensionsXYZ[0],
-                pixelHeight: study.dimensionsXYZ[1],
-                imageDigestSha256: study.sourceSeriesDigestSha256 ?? "0".repeat(64),
-                excludesOverlays: true,
-              }),
+              getBinding: () => {
+                const st = collabController.getState()
+                return {
+                  connected: st.sessionConnected,
+                  sessionId: viewSessionId,
+                  workspaceId,
+                  projectId: study.projectId,
+                  authorizationEpoch: piAuthorizationEpochRef.current,
+                  activeViewportId: st.userView.viewportId,
+                  isUserDrawing: st.isActivelyDrawing,
+                }
+              },
+              getViewState: () => {
+                const st = collabController.getState()
+                const uv = st.userView
+                return {
+                  sessionId: viewSessionId,
+                  workspaceId,
+                  projectId: study.projectId,
+                  activeViewportId: uv.viewportId,
+                  plane: uv.plane,
+                  sliceIndex: uv.sliceIndex,
+                  windowWidth: uv.windowWidth,
+                  windowLevel: uv.windowLevel,
+                  crosshairVoxel: crosshairVoxelRef.current,
+                  viewportRevision: uv.viewportRevision,
+                  followModeActive: st.mode === "following",
+                }
+              },
+              captureViewerSnapshot: () => {
+                const st = collabController.getState()
+                const uv = st.userView
+                const desc = describePlaneGeometry(study.regularGrid, uv.plane)
+                return {
+                  sessionId: viewSessionId,
+                  workspaceId,
+                  projectId: study.projectId,
+                  viewportId: uv.viewportId,
+                  viewportRevision: uv.viewportRevision,
+                  plane: uv.plane,
+                  sliceIndex: uv.sliceIndex,
+                  windowWidth: uv.windowWidth,
+                  windowLevel: uv.windowLevel,
+                  pixelWidth: desc.width,
+                  pixelHeight: desc.height,
+                  imageDigestSha256: study.sourceSeriesDigestSha256 ?? "0".repeat(64),
+                  excludesOverlays: true,
+                }
+              },
               focusAnchor: (req) => {
                 handleFocusObservedThumbnail({
                   id: req.anchorId,

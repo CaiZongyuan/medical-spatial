@@ -638,4 +638,132 @@ describe("AgentSessionRuntime edge cases, auto-compaction, adapter facade & secu
     })
     expect(resumedTurn.status).toBe("completed")
   })
+
+  it("A3: executes multi-round tool calls even with assistant preamble text and pauses immediately before subsequent tools or follow-ups on requiresHumanApproval", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const recordedRequests: Array<{
+      roundCount: number
+      toolResultCount: number
+      preamble?: string
+    }> = []
+
+    const driver = new MockModelDriver()
+    const baseInvoke = driver.invokeTurn.bind(driver)
+    driver.invokeTurn = async (req) => {
+      recordedRequests.push({
+        roundCount: req.toolRounds?.length ?? 0,
+        toolResultCount: req.toolResults?.length ?? 0,
+        preamble: req.toolRounds?.[0]?.assistantText,
+      })
+      return baseInvoke(req)
+    }
+
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+    })
+
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+    })
+
+    // 1. Multi-round chain (3 LLM calls: Round 1 preamble + tool -> Round 2 tool -> Round 3 final answer)
+    driver.enqueueResponse({
+      assistantText: "Let me inspect ROI 1 first.",
+      toolCalls: [
+        {
+          callId: "mr-1",
+          name: harness.readToolCall.name,
+          arguments: { roiIjk: [1, 1, 1, 4, 4, 4] },
+          idempotencyKey: "k-mr-1",
+        },
+      ],
+      usage: { inputTokens: 50, outputTokens: 15, totalTokens: 65 },
+    })
+    driver.enqueueResponse({
+      assistantText: "Checking ROI 2 as well.",
+      toolCalls: [
+        {
+          callId: "mr-2",
+          name: harness.readToolCall.name,
+          arguments: { roiIjk: [2, 2, 2, 5, 5, 5] },
+          idempotencyKey: "k-mr-2",
+        },
+      ],
+      usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+    })
+    driver.enqueueResponse({
+      assistantText: "Final clinical summary across both ROIs.",
+      usage: { inputTokens: 110, outputTokens: 25, totalTokens: 135 },
+    })
+
+    const multiReceipt = await runtime.submitTurn(session.sessionId, {
+      message: "Inspect both ROIs",
+      maxToolRounds: 4,
+    })
+
+    expect(multiReceipt.status).toBe("completed")
+    expect(multiReceipt.assistantText).toBe("Final clinical summary across both ROIs.")
+    expect(multiReceipt.toolReceiptIds).toHaveLength(2)
+    expect(multiReceipt.usage.totalTokens).toBe(300)
+    expect(recordedRequests).toEqual([
+      { roundCount: 0, toolResultCount: 0, preamble: undefined },
+      { roundCount: 1, toolResultCount: 1, preamble: "Let me inspect ROI 1 first." },
+      { roundCount: 2, toolResultCount: 1, preamble: "Let me inspect ROI 1 first." },
+    ])
+
+    // 2. Batch with [approvalTool, readTool]: MUST pause on approvalTool, skip readTool, and fire ZERO follow-up LLM calls!
+    const callsBeforeApproval = driver.callCount
+    let secondToolExecuted = false
+    const origGetTool = harness.tools.getTool.bind(harness.tools)
+    harness.tools.getTool = async (name, scope) => {
+      const tool = await origGetTool(name, scope)
+      if (tool && name === harness.readToolCall.name) {
+        return {
+          ...tool,
+          execute: async (args, ctx) => {
+            secondToolExecuted = true
+            return tool.execute(args, ctx)
+          },
+        }
+      }
+      return tool
+    }
+
+    driver.enqueueResponse({
+      assistantText: "Requesting approval before reading.",
+      toolCalls: [
+        {
+          callId: "ap-1",
+          name: harness.approvalToolCall.name,
+          arguments: harness.approvalToolCall.arguments,
+          idempotencyKey: "k-ap-1",
+        },
+        {
+          callId: "ap-2",
+          name: harness.readToolCall.name,
+          arguments: { roiIjk: [0, 0, 0, 2, 2, 2] },
+          idempotencyKey: "k-ap-2",
+        },
+      ],
+    })
+
+    const paused = await runtime.submitTurn(session.sessionId, {
+      message: "Apply edit then read",
+      maxToolRounds: 4,
+    })
+    expect(paused.status).toBe("awaiting_tool_approval")
+    expect(paused.pendingApprovalId).toBeTruthy()
+    expect(secondToolExecuted).toBe(false)
+    expect(driver.callCount).toBe(callsBeforeApproval + 1)
+  })
 })

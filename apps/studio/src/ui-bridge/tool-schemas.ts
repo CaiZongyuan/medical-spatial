@@ -743,6 +743,59 @@ export function getStudioToolSchemaCatalog(): Readonly<
         worldLPS: "mm (patient LPS)",
       },
     },
+
+    "ui.snapshot": {
+      description: "Snapshot active @ui-sdk controls (excludes hidden/secret).",
+      workflowGroup: "ui_control",
+      actionKind: "ui",
+      parameters: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+
+    "ui.query": {
+      description: "Query @ui-sdk controls or items by text/kind/within.",
+      workflowGroup: "ui_control",
+      actionKind: "ui",
+      parameters: {
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          within: { type: "string" },
+          kind: { type: "string" },
+          closed: { type: "boolean" },
+          from: { type: "integer", minimum: 0 },
+        },
+        additionalProperties: false,
+      },
+    },
+
+    "ui.act": {
+      description: "Execute structured @ui-sdk steps (confirm-gated fail-closed).",
+      workflowGroup: "ui_control",
+      actionKind: "ui",
+      parameters: {
+        type: "object",
+        properties: {
+          steps: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                ref: { type: "string" },
+                action: { type: "string" },
+                args: { type: "array" },
+              },
+              required: ["ref", "action"],
+            },
+          },
+        },
+        required: ["steps"],
+        additionalProperties: false,
+      },
+    },
   }
 
   return cachedCatalog

@@ -11,11 +11,16 @@ import { Button } from "../src/components/ui/button"
 import { Input } from "../src/components/ui/input"
 import { AgentPresencePanel } from "../src/components/AgentPresencePanel"
 import { CollapsedAgentStatusBar } from "../src/components/CollapsedAgentStatusBar"
+import { ConnectionDialog } from "../src/components/ConnectionDialog"
+import { ReviewDiffBanner } from "../src/components/ReviewDiffBanner"
 import { ReviewQueuePanel } from "../src/components/ReviewQueuePanel"
 import { StudioClinMeshAgentSidebar } from "../src/components/StudioClinMeshAgentSidebar"
 import { StudyWorkspaceView } from "../src/components/StudyWorkspaceView"
 import { UnsavedLeaveDialog } from "../src/components/UnsavedLeaveDialog"
+import { ViewCollaborationPanel } from "../src/components/ViewCollaborationPanel"
 import { StudioAgentPresenceOverlay } from "../src/components/agent/StudioAgentPresenceOverlay"
+import { StudioSettingsView } from "../src/components/settings/StudioSettingsView"
+import { ThemeProvider } from "../src/components/theme-provider"
 import {
   clickDiscoveredUiControl,
   discoverInteractiveUiControls,
@@ -739,7 +744,16 @@ function makeStudyForCollabTests(): StudioStudyItem {
 }
 
 function makeStudyMockClient() {
-  const byteLen = 16 * 16 * 24 * 2
+  const nx = 16
+  const ny = 16
+  const nz = 24
+  const voxels = new Int16Array(nx * ny * nz)
+  for (let z = 0; z < nz; z += 1) {
+    voxels.fill((z + 1) * 10, z * nx * ny, (z + 1) * nx * ny)
+  }
+  const fullBytes = new Uint8Array(voxels.buffer)
+  const byteLen = fullBytes.byteLength
+  const viewSessionCalls: string[] = []
   const jsonRes = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), {
       status,
@@ -756,6 +770,8 @@ function makeStudyMockClient() {
         : {}
 
     if (method === "POST" && /^\/v1\/view-sessions\/[^/]+\//.test(url.pathname)) {
+      const action = url.pathname.split("/")[4] ?? "unknown"
+      viewSessionCalls.push(action)
       return jsonRes({
         ok: true,
         operationId: "viewSession.ok",
@@ -781,7 +797,6 @@ function makeStudyMockClient() {
     if (method === "GET" && /^\/v1\/assets\//.test(url.pathname)) {
       const headers = new Headers(init?.headers)
       const rangeHeader = headers.get("range")
-      const fullBytes = new Uint8Array(byteLen)
       if (rangeHeader) {
         const m = /bytes=(\d+)-(\d+)/.exec(rangeHeader)
         const start = m ? Number(m[1]) : 0
@@ -924,12 +939,13 @@ function makeStudyMockClient() {
     )
   }
 
-  return createClient({
+  const client = createClient({
     baseUrl: "http://127.0.0.1:44320",
     workspaceId: "ws-a3",
     token: "ms_test_a3",
     fetch: fetchImpl,
   })
+  return Object.assign(client, { __viewSessionCalls: viewSessionCalls })
 }
 
 describe("A3 Slice 3: ViewCollaborationController Unification, isUserDrawing Bug Fix & 0 ms Manual Takeover", () => {
@@ -1577,5 +1593,956 @@ describe("A3 Slice 4: StudioClinMeshAgentSidebar Unification onto AgentSessionRu
     expect(JSON.stringify(cloudRequests[0])).not.toContain("data:image/png")
     expect(runtimeEvents.some((e) => e.type === "turn.failed")).toBe(true)
     expect(container.textContent).toMatch(/外发|EGRESS|拒绝|云端/)
+  })
+})
+
+describe("A3 Hardening Oracles: Credential Isolation, Query/Ambiguity, Stroke Recovery, Unauthorized Nav, Multi-Round & Monotonic Safety", () => {
+  let container: HTMLDivElement
+  let root: Root
+  let uiAgent: StudioUiSdkAgentController
+
+  beforeAll(() => {
+    installUiSdkDomStubs()
+    uiAgent = createStudioUiSdkAgent({ maxHumanDeltas: 6 })
+  })
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    writeStudioSettings(DEFAULT_STUDIO_SETTINGS)
+    uiAgent.clearHumanDeltas()
+    uiAgent.setConfirmationHandler(null)
+    container = document.createElement("div")
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    window.localStorage.clear()
+    uiAgent.clearHumanDeltas()
+    uiAgent.setConfirmationHandler(null)
+  })
+
+  it("hides ConnectionDialog, BYOK settings/test, ViewCollaborationPanel grants, and ReviewDiffBanner verdict reason from createAgent & clickControlStructured, and enforces query/ambiguity/visibility/disabled guards", async () => {
+    const onApplyConn = vi.fn(async () => {})
+    const onShareOnce = vi.fn()
+    const onToggleFollow = vi.fn()
+    const onTogglePixel = vi.fn()
+    const onRevoke = vi.fn()
+    const onApprove = vi.fn()
+    const onDup1 = vi.fn()
+    const onDup2 = vi.fn()
+    const onHiddenBtn = vi.fn()
+    const onDisabledBtn = vi.fn()
+
+    writeStudioSettings({
+      ...DEFAULT_STUDIO_SETTINGS,
+      agent: {
+        ...DEFAULT_STUDIO_SETTINGS.agent,
+        mode: "byok",
+        byokProvider: "openai-compatible",
+        baseUrl: "https://api.openai.com/v1",
+        modelId: "gpt-4.1-mini",
+      },
+    })
+
+    const settingsFetch: typeof globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            discoveryEnabled: false,
+            scannedAt: "2026-12-24T00:00:00.000Z",
+            localProviders: [],
+            byokCredentials: {},
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    )
+
+    const reviewItem = makeReviewQueueState().reviews[0]!
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+        <main>
+          <ConnectionDialog
+            open
+            onOpenChange={() => {}}
+            connection={{
+              baseUrl: "http://127.0.0.1:43101",
+              workspaceId: "ws-a3",
+              sessionToken: "ms_browser_secret",
+            }}
+            health={null}
+            isConnecting={false}
+            onApplyConnection={onApplyConn}
+          />
+          <StudioSettingsView
+            connection={{
+              baseUrl: "http://127.0.0.1:43101",
+              workspaceId: "ws-a3",
+              sessionToken: "ms_browser_secret",
+            }}
+            fetchImpl={settingsFetch}
+            onOpenAgentSidebar={() => {}}
+          />
+          <ViewCollaborationPanel
+            state={{
+              sessionId: "vs-a3-1",
+              workspaceId: "ws-a3",
+              projectId: "proj-1",
+              studyId: "vol-1",
+              sessionConnected: true,
+              mode: "following",
+              authorizationBadge: "following_agent",
+              bindingEpoch: 1,
+              primaryViewportId: "main-axial",
+              availableViewportIds: ["main-axial", "coronal", "sagittal"],
+              authorizedViewportIds: ["main-axial"],
+              isActivelyDrawing: false,
+              lastAppliedFollowSequence: 0,
+              droppedLateFrameCount: 0,
+              lastTakeoverReason: null,
+              lastUnbindReason: null,
+              statusAnnouncement: "",
+              savedReturnView: null,
+              pendingFocusTarget: null,
+              staleRevisionPrompt: null,
+              historicalInspectionRef: null,
+              lastSharedSnapshot: null,
+              activeShareGrant: {
+                grantId: "g-1",
+                mode: "follow_bound",
+                viewportId: "main-axial",
+                authorizedViewportIds: ["main-axial"],
+                allowedViewportRevision: null,
+                expiresAt: "2099-01-01T00:00:00.000Z",
+                createdAt: "2026-12-24T00:00:00.000Z",
+                modelPixelAccessAuthorized: false,
+                allowedModelDestinations: [],
+                allowEditWrite: false,
+                consumed: false,
+                revoked: false,
+              },
+              userView: {
+                viewportId: "main-axial",
+                plane: "axial",
+                sliceIndex: 4,
+                worldCrosshairLPS: [0, 0, 0],
+                windowWidth: 400,
+                windowLevel: 40,
+                zoom: 1,
+                panPx: [0, 0],
+                viewportRevision: 1,
+                volume: { id: "vol-1", revision: 1 },
+                segmentation: null,
+                visibleSegmentIds: [],
+                frameId: "frame-1",
+                originLPS: [0, 0, 0],
+                stepULPS: [1, 0, 0],
+                stepVLPS: [0, 1, 0],
+                widthPx: 16,
+                heightPx: 16,
+              },
+              agentIndependentObservation: {
+                active: false,
+                runId: null,
+                observationId: null,
+                status: null,
+                sequence: 0,
+                plane: "axial",
+                sliceIndex: 0,
+                coveredSliceIndices: [],
+                label: "",
+                worldAnchorLPS: null,
+                pinnedVolume: null,
+                pinnedSegmentation: null,
+                updatedAt: null,
+              },
+            }}
+            allowModelPixelAccess={false}
+            onToggleModelPixelAccess={onTogglePixel}
+            onShareOnce={onShareOnce}
+            onFocusAgentAnchor={() => {}}
+            onToggleFollow={onToggleFollow}
+            onReturnToPreviousView={() => {}}
+            onConfirmHistoricalFocus={() => {}}
+            onDismissStaleRevisionPrompt={() => {}}
+            onRevokeAuthorization={onRevoke}
+          />
+          <ReviewDiffBanner
+            activeDiff={{
+              item: reviewItem,
+              viewLayout: "overlay",
+              overlayMode: "diff",
+              spacePeekingBaseline: false,
+              activeChangedSlice: 4,
+              savedReturnView: {
+                plane: "axial",
+                sliceIndex: 4,
+                windowWidth: 400,
+                windowLevel: 40,
+              },
+            }}
+            busy={false}
+            onChangeViewLayout={() => {}}
+            onChangeOverlayMode={() => {}}
+            onToggleSpacePeek={() => {}}
+            onJumpToSlice={() => {}}
+            onReturnToPreviousView={() => {}}
+            onApprove={onApprove}
+            onReject={() => {}}
+            onRecompare={() => {}}
+            onAdoptToDraft={() => {}}
+          />
+          <Button type="button" onClick={onDup1} data-testid="dup-btn-1">
+            导出报告
+          </Button>
+          <Button type="button" onClick={onDup2} data-testid="dup-btn-2">
+            导出报告
+          </Button>
+          <button
+            type="button"
+            hidden
+            onClick={onHiddenBtn}
+            data-testid="native-hidden-btn"
+          >
+            隐藏按钮
+          </button>
+          <button
+            type="button"
+            disabled
+            onClick={onDisabledBtn}
+            data-testid="native-disabled-btn"
+          >
+            禁用按钮
+          </button>
+        </main>
+        </ThemeProvider>,
+      )
+    })
+
+    const snap = uiAgent.snapshot({ includeOffPage: false })
+    const snapLabels = snap.map((c) => c.label ?? "")
+
+    // ALL credential / exfiltration / grant / verdict controls MUST be invisible in snapshot
+    expect(snapLabels.some((l) => l.includes("Core HTTP 地址"))).toBe(false)
+    expect(snapLabels.some((l) => l.includes("连接并刷新"))).toBe(false)
+    expect(snapLabels.some((l) => l.includes("测试当前配置连接"))).toBe(false)
+    expect(snapLabels.some((l) => l.includes("分享当前视图"))).toBe(false)
+    expect(snapLabels.some((l) => l.includes("停止跟随"))).toBe(false)
+    expect(snapLabels.some((l) => l.includes("裁决备注或拒绝理由"))).toBe(false)
+    expect(snapLabels.some((l) => l.includes("批准候选修订"))).toBe(false)
+
+    // clickControlStructured MUST refuse every hidden credential/grant/verdict testId
+    for (const hiddenTestId of [
+      "conn-apply-btn",
+      "settings-test-connection-btn",
+      "collab-model-pixel-toggle",
+      "collab-share-once-btn",
+      "collab-follow-toggle-btn",
+      "collab-revoke-auth-btn",
+      "review-verdict-reason-input",
+      "review-diff-approve-btn",
+      "native-hidden-btn",
+      "native-disabled-btn",
+    ]) {
+      const res = await uiAgent.clickControlStructured({ testId: hiddenTestId })
+      expect(res.ok, `${hiddenTestId} must be refused`).toBe(false)
+    }
+    expect(onApplyConn).not.toHaveBeenCalled()
+    expect(onShareOnce).not.toHaveBeenCalled()
+    expect(onToggleFollow).not.toHaveBeenCalled()
+    expect(onTogglePixel).not.toHaveBeenCalled()
+    expect(onRevoke).not.toHaveBeenCalled()
+    expect(onApprove).not.toHaveBeenCalled()
+    expect(onHiddenBtn).not.toHaveBeenCalled()
+    expect(onDisabledBtn).not.toHaveBeenCalled()
+
+    // Direct uiAgent.query(...) finds named visible controls
+    const queried = await uiAgent.query({ text: "导出报告" })
+    expect(Array.isArray(queried)).toBe(true)
+    expect((queried as Array<{ label?: string }>).length).toBeGreaterThanOrEqual(2)
+
+    // Whitespace labelQuery MUST be rejected (never click first button on page)
+    const wsClick = await uiAgent.clickControlStructured({ labelQuery: "   " })
+    expect(wsClick.ok).toBe(false)
+
+    // Ambiguous duplicate labelQuery MUST fail closed with ambiguity error instead of clicking first match
+    const ambClick = await uiAgent.clickControlStructured({ labelQuery: "导出报告" })
+    expect(ambClick.ok).toBe(false)
+    expect(ambClick.summary).toContain("歧义")
+    expect(onDup1).not.toHaveBeenCalled()
+    expect(onDup2).not.toHaveBeenCalled()
+  })
+
+  it("recovers isActivelyDrawing on lostpointercapture/window.blur, triggers 0ms takeover on contour/WL/zoom buttons, refuses unauthorized & post-takeover nav, computes target-slice HU, fails closed on missing offscreen render, and drives LiveViewSessionRegistry lifecycle", async () => {
+    const client = makeStudyMockClient()
+    const study = makeStudyForCollabTests()
+    const bridgeRef: React.MutableRefObject<StudioAgentBridgeController | null> = {
+      current: null,
+    }
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={client}
+          workspaceId="ws-a3"
+          study={study}
+          sliceIndex={12}
+          activeDraftId="draft-a3-1"
+          agentBridgeRef={bridgeRef}
+          onSliceChange={() => {}}
+          onSelectDraft={() => {}}
+          onCreateDraft={async () => study.drafts[0]!}
+          onOpenImportSeg={() => {}}
+          onReturnToProject={() => {}}
+          onRefreshStudy={async () => {}}
+        />,
+      )
+    })
+    await act(async () => {
+      await new Promise((r) => window.setTimeout(r, 80))
+    })
+
+    const collab = (
+      window as unknown as { __MS_STUDIO_VIEW_COLLAB__?: ViewCollaborationController }
+    ).__MS_STUDIO_VIEW_COLLAB__!
+    expect(collab).toBeDefined()
+    expect(client.__viewSessionCalls).toContain("register")
+
+    // 1. Target-slice HU integrity & fail-closed offscreen check
+    // Human sits on axial z=12 (HU=130). Agent inspects axial z=4 (HU=50).
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL
+    HTMLCanvasElement.prototype.getContext = (() => ({
+      createImageData: (w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+      putImageData: () => {},
+      fillRect: () => {},
+      drawImage: () => {},
+      measureText: () => ({ width: 80 }),
+      fillText: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      closePath: () => {},
+      stroke: () => {},
+      fill: () => {},
+      arc: () => {},
+      ellipse: () => {},
+      setLineDash: () => {},
+      strokeRect: () => {},
+      clearRect: () => {},
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.toDataURL = () =>
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0s8AAAAASUVORK5CYII="
+    try {
+      let inspected: Awaited<
+        ReturnType<NonNullable<StudioAgentBridgeController["inspectSlice"]>>
+      > = null
+      await act(async () => {
+        inspected = await bridgeRef.current!.inspectSlice!({
+          plane: "axial",
+          sliceIndex: 4,
+          windowPreset: "liver",
+        })
+      })
+      expect(inspected).not.toBeNull()
+      expect(inspected!.sliceIndex).toBe(4)
+      expect(inspected!.huAtCrosshair).toBe(50)
+    } finally {
+      HTMLCanvasElement.prototype.toDataURL = origToDataURL
+      HTMLCanvasElement.prototype.getContext = origGetContext
+    }
+
+    // When offscreen render fails (no 2D context / bad PNG) on a DIFFERENT slice/plane, MUST fail closed (null) — NEVER capture human's live canvas!
+    HTMLCanvasElement.prototype.toDataURL = () => "invalid-not-image"
+    try {
+      let failed: Awaited<
+        ReturnType<NonNullable<StudioAgentBridgeController["inspectSlice"]>>
+      > = null
+      await act(async () => {
+        failed = await bridgeRef.current!.inspectSlice!({
+          plane: "axial",
+          sliceIndex: 2,
+          windowPreset: "lung",
+        })
+      })
+      expect(failed).toBeNull()
+    } finally {
+      HTMLCanvasElement.prototype.toDataURL = origToDataURL
+    }
+
+    // 2. Unauthorized viewport refusal during axial-only Follow mode (coronal MUST be rejected without hijacking)
+    await act(async () => {
+      collab.startFollow({ authorizedViewportIds: ["main-axial"] })
+    })
+    const sliceBeforeUnauthorized = collab.getState().userView.sliceIndex
+    let coronalAttempt = { ok: true, summary: "" }
+    await act(async () => {
+      coronalAttempt = bridgeRef.current!.dispatchCommand({
+        type: "set-slice",
+        plane: "coronal",
+        sliceIndex: 7,
+      })
+    })
+    expect(coronalAttempt.ok).toBe(false)
+    expect(coronalAttempt.summary).toContain("UNAUTHORIZED_VIEWPORT")
+    expect(collab.getState().userView.plane).toBe("axial")
+    expect(collab.getState().userView.sliceIndex).toBe(sliceBeforeUnauthorized)
+
+    // 3. In-canvas W/L preset button & Zoom button MUST trigger 0ms synchronous takeover
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="wl-preset-liver-narrow"]')!
+        .click()
+    })
+    expect(collab.getState().mode).toBe("independent")
+    expect(collab.getState().authorizationBadge).toBe("manual_takeover")
+
+    // Post-manual_takeover navigation MUST be refused without silently hijacking human viewport!
+    let postTakeoverAttempt = { ok: true, summary: "" }
+    await act(async () => {
+      postTakeoverAttempt = bridgeRef.current!.dispatchCommand({
+        type: "set-slice",
+        plane: "axial",
+        sliceIndex: 19,
+      })
+    })
+    expect(postTakeoverAttempt.ok).toBe(false)
+    expect(postTakeoverAttempt.summary).toContain("MANUAL_TAKEOVER_ACTIVE")
+    expect(collab.getState().userView.sliceIndex).toBe(sliceBeforeUnauthorized)
+
+    // Re-enter Follow -> Zoom "+" button triggers 0ms takeover
+    await act(async () => {
+      collab.startFollow({ authorizedViewportIds: ["main-axial"] })
+    })
+    expect(collab.getState().mode).toBe("following")
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="zoom-in-btn"]')!.click()
+    })
+    expect(collab.getState().mode).toBe("independent")
+    expect(collab.getState().authorizationBadge).toBe("manual_takeover")
+
+    // 4. Contour tool click triggers 0ms takeover AND does NOT leave isActivelyDrawing stuck true
+    await act(async () => {
+      collab.startFollow({ authorizedViewportIds: ["main-axial"] })
+      bridgeRef.current!.dispatchCommand({
+        type: "set-active-tool",
+        tool: "contour-fill",
+      })
+    })
+    const canvas = container.querySelector<HTMLCanvasElement>(
+      '[data-testid="axial-slice-canvas"]',
+    )!
+    await act(async () => {
+      canvas.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerId: 31,
+          clientX: 40,
+          clientY: 40,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+    })
+    expect(collab.getState().mode).toBe("independent")
+    expect(collab.getState().authorizationBadge).toBe("manual_takeover")
+    expect(collab.getState().isActivelyDrawing).toBe(false)
+
+    // 5. Brush stroke isActivelyDrawing recovers cleanly on lostpointercapture AND window.blur
+    await act(async () => {
+      bridgeRef.current!.dispatchCommand({ type: "set-active-tool", tool: "brush" })
+    })
+    await act(async () => {
+      canvas.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerId: 41,
+          clientX: 45,
+          clientY: 45,
+          bubbles: true,
+        }),
+      )
+    })
+    expect(collab.getState().isActivelyDrawing).toBe(true)
+    await act(async () => {
+      canvas.dispatchEvent(
+        new PointerEvent("lostpointercapture", { pointerId: 41, bubbles: true }),
+      )
+    })
+    expect(collab.getState().isActivelyDrawing).toBe(false)
+
+    await act(async () => {
+      canvas.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerId: 42,
+          clientX: 45,
+          clientY: 45,
+          bubbles: true,
+        }),
+      )
+    })
+    expect(collab.getState().isActivelyDrawing).toBe(true)
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"))
+    })
+    expect(collab.getState().isActivelyDrawing).toBe(false)
+
+    // Unmount triggers LiveViewSessionRegistry disconnect
+    await act(async () => {
+      root.unmount()
+    })
+    expect(client.__viewSessionCalls).toContain("disconnect")
+    // Re-create root for afterEach cleanly
+    root = createRoot(container)
+  })
+
+  it("enforces modelPixelAccessAuthorized=false on loopback, multi-round tool calls with preamble, approval pause halting batch, Stop-then-Send monotonic safety, scope-switch abort, error redaction, and in-place confirmation UI", async () => {
+    const fakeSlicePng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0s8AAAAASUVORK5CYII="
+    writeStudioSettings({
+      ...DEFAULT_STUDIO_SETTINGS,
+      agent: {
+        ...DEFAULT_STUDIO_SETTINGS.agent,
+        mode: "local-cli",
+        localProviderId: "pi:local-hardening",
+        modelId: "qwen-local",
+        reasoningEffort: "low",
+        autoAttachSliceVision: true,
+        approvals: {
+          reconstruct3d: "per-item",
+          createDraft: "per-item",
+          runUvScript: "per-item",
+        },
+      },
+    })
+
+    const encoder = new TextEncoder()
+    const makeSse = (events: Array<{ event: string; data: unknown }>) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            for (const ev of events) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`,
+                ),
+              )
+            }
+            controller.close()
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      )
+
+    const catalogPayload = {
+      ok: true,
+      data: {
+        discoveryEnabled: true,
+        scannedAt: "2026-12-24T00:00:00.000Z",
+        localProviders: [
+          {
+            id: "pi:local-hardening",
+            source: "pi",
+            providerKey: "local-hardening",
+            displayName: "Pi · Local Hardening",
+            api: "openai-completions",
+            baseUrlHost: "127.0.0.1:3425",
+            originPath: "~/.pi/agent/models.json",
+            authReady: true,
+            authKind: "api-key",
+            defaultModelId: "qwen-local",
+            defaultThinkingLevel: "low",
+            models: [
+              {
+                id: "qwen-local",
+                name: "Qwen Local",
+                api: "openai-completions",
+                contextWindow: 128_000,
+                maxTokens: 8_192,
+                reasoning: true,
+                supportedThinkingLevels: ["off", "low", "medium", "high"],
+                supportsAdaptiveThinking: false,
+                isDefault: true,
+              },
+            ],
+          },
+        ],
+        byokCredentials: {},
+      },
+    }
+
+    let scenario:
+      | "pixel-denied"
+      | "multi-round-and-confirm"
+      | "approval-pause"
+      | "error-redact"
+      | "stop-then-send" = "pixel-denied"
+    let streamCount = 0
+    let releaseTurn1: (() => void) | null = null
+    let turn1Aborted = false
+    const dispatchedCommands: string[] = []
+    const confirmedBtnClicked = vi.fn()
+
+    const mockFetch: typeof globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/v1/agent/providers/catalog")) {
+        return new Response(JSON.stringify(catalogPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      }
+      if (url.includes("/v1/agent/chat/stream")) {
+        streamCount += 1
+        if (scenario === "multi-round-and-confirm") {
+          if (streamCount === 1) {
+            return makeSse([
+              { event: "start", data: { type: "start", provider: "pi:local-hardening", modelId: "qwen-local", api: "openai-completions" } },
+              { event: "text_delta", data: { type: "text_delta", delta: "先确认敏感按钮操作。" } },
+              {
+                event: "done",
+                data: {
+                  type: "done",
+                  result: {
+                    provider: "pi:local-hardening",
+                    modelId: "qwen-local",
+                    api: "openai-completions",
+                    content: "先确认敏感按钮操作。",
+                    toolCalls: [
+                      {
+                        id: "tc-confirm-1",
+                        name: "ui_click_control",
+                        arguments: JSON.stringify({ testId: "sidebar-confirm-target-btn" }),
+                      },
+                    ],
+                    latencyMs: 10,
+                  },
+                },
+              },
+            ])
+          }
+          if (streamCount === 2) {
+            return makeSse([
+              { event: "start", data: { type: "start", provider: "pi:local-hardening", modelId: "qwen-local", api: "openai-completions" } },
+              { event: "text_delta", data: { type: "text_delta", delta: "再切到肺窗。" } },
+              {
+                event: "done",
+                data: {
+                  type: "done",
+                  result: {
+                    provider: "pi:local-hardening",
+                    modelId: "qwen-local",
+                    api: "openai-completions",
+                    content: "再切到肺窗。",
+                    toolCalls: [
+                      {
+                        id: "tc-wl-2",
+                        name: "ui_set_window_level",
+                        arguments: JSON.stringify({ width: 1500, level: -600 }),
+                      },
+                    ],
+                    latencyMs: 10,
+                  },
+                },
+              },
+            ])
+          }
+          return makeSse([
+            { event: "start", data: { type: "start", provider: "pi:local-hardening", modelId: "qwen-local", api: "openai-completions" } },
+            { event: "text_delta", data: { type: "text_delta", delta: "三轮任务全部完成。" } },
+            {
+              event: "done",
+              data: {
+                type: "done",
+                result: {
+                  provider: "pi:local-hardening",
+                  modelId: "qwen-local",
+                  api: "openai-completions",
+                  content: "三轮任务全部完成。",
+                  toolCalls: [],
+                  latencyMs: 10,
+                },
+              },
+            },
+          ])
+        }
+
+        if (scenario === "approval-pause") {
+          return makeSse([
+            { event: "start", data: { type: "start", provider: "pi:local-hardening", modelId: "qwen-local", api: "openai-completions" } },
+            {
+              event: "done",
+              data: {
+                type: "done",
+                result: {
+                  provider: "pi:local-hardening",
+                  modelId: "qwen-local",
+                  api: "openai-completions",
+                  content: "准备重建 3D 表面。",
+                  toolCalls: [
+                    { id: "tc-apr-1", name: "core_reconstruct_3d", arguments: "{}" },
+                    { id: "tc-after-apr-2", name: "ui_set_theme", arguments: JSON.stringify({ theme: "dark" }) },
+                  ],
+                  latencyMs: 10,
+                },
+              },
+            },
+          ])
+        }
+
+        if (scenario === "error-redact") {
+          throw new Error(
+            "Upstream failed reading C:\\Users\\clinician\\secret.dcm with key sk-ant-secret1234567890abcdef",
+          )
+        }
+
+        if (scenario === "stop-then-send") {
+          if (streamCount === 1) {
+            return await new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  turn1Aborted = true
+                  const err = new Error("Aborted")
+                  err.name = "AbortError"
+                  releaseTurn1 = () => reject(err)
+                },
+                { once: true },
+              )
+            })
+          }
+          return makeSse([
+            { event: "start", data: { type: "start", provider: "pi:local-hardening", modelId: "qwen-local", api: "openai-completions" } },
+            { event: "text_delta", data: { type: "text_delta", delta: "第二轮回复安全完成。" } },
+            {
+              event: "done",
+              data: {
+                type: "done",
+                result: {
+                  provider: "pi:local-hardening",
+                  modelId: "qwen-local",
+                  api: "openai-completions",
+                  content: "第二轮回复安全完成。",
+                  toolCalls: [],
+                  latencyMs: 10,
+                },
+              },
+            },
+          ])
+        }
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 })
+    })
+
+    const renderSidebar = async (props: {
+      readonly pixelAuth?: boolean
+      readonly ctx?: StudioPlatformViewContext
+    }) => {
+      await act(async () => {
+        root.render(
+          <div>
+            <main>
+              <Button
+                type="button"
+                data-agent-confirm="确认重置当前工作区演示视图"
+                data-testid="sidebar-confirm-target-btn"
+                onClick={confirmedBtnClicked}
+              >
+                重置演示视图
+              </Button>
+            </main>
+            <StudioClinMeshAgentSidebar
+              open
+              viewContext={props.ctx ?? SIDEBAR_TEST_CONTEXT}
+              modelPixelAccessAuthorized={props.pixelAuth}
+              connection={{
+                baseUrl: "http://127.0.0.1:43101",
+                workspaceId: "ws-a3-sidebar",
+                sessionToken: "ms_test_a3",
+              }}
+              fetchImpl={mockFetch}
+              uiSdkAgent={uiAgent}
+              onCollapse={() => {}}
+              onExpand={() => {}}
+              onDispatchCommand={(cmd) => {
+                dispatchedCommands.push(cmd.type)
+                return { ok: true, summary: `done ${cmd.type}` }
+              }}
+              onCaptureViewport={() => fakeSlicePng}
+            />
+          </div>,
+        )
+      })
+    }
+
+    const submitText = async (text: string) => {
+      const composer = container.querySelector<HTMLTextAreaElement>(
+        '[data-testid="clinmesh-agent-composer-input"]',
+      )!
+      const setVal = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )?.set
+      await act(async () => {
+        setVal?.call(composer, text)
+        composer.dispatchEvent(new Event("input", { bubbles: true }))
+      })
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-send-btn"]')!
+          .click()
+      })
+    }
+
+    // 1. modelPixelAccessAuthorized=false MUST block CT PNG egress EVEN on loopback!
+    scenario = "pixel-denied"
+    streamCount = 0
+    await renderSidebar({ pixelAuth: false })
+    await submitText("请看当前切片")
+    expect(streamCount).toBe(0)
+    expect(container.textContent).toContain("EGRESS_DESTINATION_DENIED")
+
+    // 2. Multi-round tool calls with preamble text + live in-place confirmation UI!
+    scenario = "multi-round-and-confirm"
+    streamCount = 0
+    writeStudioSettings({
+      ...DEFAULT_STUDIO_SETTINGS,
+      agent: {
+        ...DEFAULT_STUDIO_SETTINGS.agent,
+        mode: "local-cli",
+        localProviderId: "pi:local-hardening",
+        modelId: "qwen-local",
+        reasoningEffort: "low",
+        autoAttachSliceVision: false,
+        approvals: {
+          reconstruct3d: "per-item",
+          createDraft: "per-item",
+          runUvScript: "per-item",
+        },
+      },
+    })
+    await renderSidebar({ pixelAuth: true })
+
+    // Trigger turn without awaiting its completion while confirmation UI waits for clinician click
+    const composer = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="clinmesh-agent-composer-input"]',
+    )!
+    const setVal = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set
+    await act(async () => {
+      setVal?.call(composer, "帮我重置演示视图并切肺窗")
+      composer.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-send-btn"]')!
+        .click()
+      await new Promise((r) => window.setTimeout(r, 30))
+    })
+
+    // In-place confirmation card MUST appear and be data-agent-hidden
+    const confirmCard = container.querySelector('[data-testid="agent-ui-confirm-card"]')
+    expect(confirmCard).not.toBeNull()
+    expect(confirmCard?.getAttribute("data-agent-hidden")).toBe("")
+    expect(confirmCard?.textContent).toContain("确认重置当前工作区演示视图")
+    expect(confirmedBtnClicked).not.toHaveBeenCalled()
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="agent-ui-confirm-approve-btn"]')!
+        .click()
+      await new Promise((r) => window.setTimeout(r, 200))
+    })
+
+    expect(confirmedBtnClicked).toHaveBeenCalledTimes(1)
+    expect(streamCount).toBe(3)
+    expect(dispatchedCommands).toContain("set-window-level")
+    expect(container.textContent).toContain("三轮任务全部完成")
+
+    // 3. Approval-gated tool pauses immediately, skips second tool in batch, fires ZERO Round-2 LLM calls!
+    scenario = "approval-pause"
+    streamCount = 0
+    dispatchedCommands.length = 0
+    await submitText("重建 3D 并切深色主题")
+    expect(streamCount).toBe(1)
+    expect(dispatchedCommands).not.toContain("set-theme")
+    const approvalCard = container.querySelector('[data-testid="agent-approval-card"]')
+    expect(approvalCard).not.toBeNull()
+    expect(approvalCard?.getAttribute("data-agent-hidden")).toBe("")
+
+    // 4. Error redaction: local Windows path & API secret MUST NOT appear in UI
+    scenario = "error-redact"
+    streamCount = 0
+    await submitText("触发上游异常")
+    expect(container.textContent).not.toContain("C:\\Users\\clinician")
+    expect(container.textContent).not.toContain("sk-ant-secret1234567890abcdef")
+
+    // 5. Stop-then-Send monotonic token safety + scope switch abort
+    scenario = "stop-then-send"
+    streamCount = 0
+    await act(async () => {
+      setVal?.call(composer, "长时间任务一")
+      composer.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-send-btn"]')!
+        .click()
+      await new Promise((r) => window.setTimeout(r, 20))
+    })
+    // Click Stop while Turn 1 is still hung
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-stop-btn"]')!
+        .click()
+    })
+    expect(turn1Aborted).toBe(true)
+
+    // Immediately start Turn 2 BEFORE Turn 1's rejection finishes unwinding!
+    await submitText("第二轮立即发送")
+    await act(async () => {
+      releaseTurn1?.()
+      await new Promise((r) => window.setTimeout(r, 20))
+    })
+    expect(container.textContent).toContain("第二轮回复安全完成")
+    expect(streamCount).toBe(2)
+
+    // Scope switch aborts any in-flight turn cleanly
+    streamCount = 0
+    turn1Aborted = false
+    await act(async () => {
+      setVal?.call(composer, "切项目前发送")
+      composer.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-send-btn"]')!
+        .click()
+      await new Promise((r) => window.setTimeout(r, 20))
+    })
+    await renderSidebar({
+      pixelAuth: true,
+      ctx: {
+        ...SIDEBAR_TEST_CONTEXT,
+        activeProjectId: "proj-other",
+        activeProjectName: "Other Project",
+      },
+    })
+    expect(turn1Aborted).toBe(true)
+    releaseTurn1?.()
   })
 })

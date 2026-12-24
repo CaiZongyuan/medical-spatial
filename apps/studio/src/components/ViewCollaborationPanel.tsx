@@ -173,11 +173,14 @@ export function ViewCollaborationPanel({
         </div>
       </div>
 
-      {/* Independent Model Pixel Access Consent Toggle */}
-      <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border/70 bg-background px-2 py-1 text-[11px]">
+      <label
+        data-agent-hidden=""
+        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border/70 bg-background px-2 py-1 text-[11px]"
+      >
         <span className="text-muted-foreground">允许模型读取本次分享像素（独立核对）</span>
         <input
           type="checkbox"
+          data-agent-hidden=""
           checked={allowModelPixelAccess}
           onChange={(e) => onToggleModelPixelAccess(e.target.checked)}
           data-testid="collab-model-pixel-toggle"
@@ -185,7 +188,6 @@ export function ViewCollaborationPanel({
         />
       </label>
 
-      {/* Primary Action Buttons */}
       <div
         ref={actionControlsRef}
         data-persistent-layer="true"
@@ -197,6 +199,7 @@ export function ViewCollaborationPanel({
           variant="outline"
           disabled={!state.sessionConnected}
           onClick={onShareOnce}
+          data-agent-hidden=""
           data-testid="collab-share-once-btn"
           title="仅采集获准视口渲染层（排除活动条、虚拟光标和悬浮提示）的单次版本"
         >
@@ -224,6 +227,7 @@ export function ViewCollaborationPanel({
           aria-pressed={isFollowing}
           disabled={!state.sessionConnected && !isFollowing}
           onClick={onToggleFollow}
+          data-agent-hidden=""
           data-testid="collab-follow-toggle-btn"
           title="仅联动获准视口的已完成观察；手动滚动、拖动或绘制立即接管"
         >
@@ -274,6 +278,7 @@ export function ViewCollaborationPanel({
           <button
             type="button"
             onClick={onRevokeAuthorization}
+            data-agent-hidden=""
             data-testid="collab-revoke-auth-btn"
             className="shrink-0 underline hover:opacity-80"
           >

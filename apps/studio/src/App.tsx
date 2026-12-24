@@ -70,13 +70,13 @@ import {
 } from "@/lib/studio-branding-store"
 import { UnsavedLeaveDialog } from "@/components/UnsavedLeaveDialog"
 import {
-  clickDiscoveredUiControl,
   type StudioAgentBridgeController,
   type StudioAgentPresenceState,
   type StudioAgentUiCommand,
   type StudioPlatformViewContext,
   type StudioUiCommandExecutionResult,
 } from "@/lib/studio-agent-orchestration"
+import { getStudioUiSdkAgent } from "@/ui-bridge/ui-sdk-agent"
 import {
   ThemeProvider,
   useOptionalTheme,
@@ -3711,7 +3711,7 @@ function StudioWorkbenchShell({
                 return studyAgentBridgeRef.current.dispatchCommand(cmd)
               }
               if (cmd.type === "click-ui-control") {
-                return clickDiscoveredUiControl(cmd)
+                return getStudioUiSdkAgent().clickControlSync(cmd)
               }
               return {
                 ok: false,

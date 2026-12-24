@@ -1096,6 +1096,7 @@ export function StudioSettingsView({
 
               {/* BYOK Provider Connection & Encrypted Server Credential Store */}
               {settings.agent.mode === "byok" ? (
+                <div data-agent-hidden="" data-testid="settings-byok-section-hidden">
                 <SettingsSection
                   title={<h2 className="text-sm font-semibold">服务商接入（BYOK / Ollama）</h2>}
                   description="API Key 经 AES-256-GCM 加密写入服务端独立凭据文件，绝不留在浏览器 localStorage、业务 SQLite 或日志中。"
@@ -1266,6 +1267,7 @@ export function StudioSettingsView({
                     ) : null}
                   </SettingsCard>
                 </SettingsSection>
+                </div>
               ) : null}
 
               {/* Assistant Behavior & Connection Test */}
@@ -1404,20 +1406,22 @@ export function StudioSettingsView({
 
                   <div className="space-y-3 px-4 py-3.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        data-testid="settings-test-connection-btn"
-                        disabled={testBusy}
-                        onClick={() => void handleRunConnectionTest()}
-                      >
-                        {testBusy ? (
-                          <RefreshCwIcon className="size-3.5 animate-spin" />
-                        ) : (
-                          <PlugZapIcon className="size-3.5" />
-                        )}
-                        {testBusy ? "正在测试连接…" : "测试当前配置连接"}
-                      </Button>
+                      <span data-agent-hidden="">
+                        <Button
+                          type="button"
+                          size="sm"
+                          data-testid="settings-test-connection-btn"
+                          disabled={testBusy}
+                          onClick={() => void handleRunConnectionTest()}
+                        >
+                          {testBusy ? (
+                            <RefreshCwIcon className="size-3.5 animate-spin" />
+                          ) : (
+                            <PlugZapIcon className="size-3.5" />
+                          )}
+                          {testBusy ? "正在测试连接…" : "测试当前配置连接"}
+                        </Button>
+                      </span>
                       <Button
                         type="button"
                         size="sm"
