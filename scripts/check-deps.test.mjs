@@ -278,7 +278,7 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { readFileSync } from "node:fs"\nexport const badAgentSdkUi = readFileSync\n',
     )
 
-    // 12. host importing forbidden packages, node:sqlite in runtime, and node:* in browser entries
+    // 12. host importing forbidden packages, subpaths, node:sqlite/bare sqlite in runtime, and node:* / bare builtins / ./runtime in browser entries
     write(
       "packages/host/package.json",
       JSON.stringify({
@@ -287,6 +287,8 @@ test("catches dependency direction and boundary escape violations", () => {
           "@medical-spatial/studio": "workspace:*",
           "@medical-spatial/server": "workspace:*",
           "@medical-spatial/core": "workspace:*",
+          "@medical-spatial/cli": "workspace:*",
+          "@medical-spatial/imaging": "workspace:*",
           hono: "5.0.3",
           "@hono/node-server": "2.1.13",
           "better-sqlite3": "^11.0.0",
@@ -299,11 +301,11 @@ test("catches dependency direction and boundary escape violations", () => {
     )
     write(
       "packages/host/src/runtime.ts",
-      'import { fork } from "node:child_process"\nimport { DatabaseSync } from "node:sqlite"\nexport const badHostRuntime = [fork, DatabaseSync]\n',
+      'import { fork } from "node:child_process"\nimport { DatabaseSync } from "node:sqlite"\nimport sqliteBare from "sqlite"\nimport { ensureWorkspaceService } from "@medical-spatial/server/service-manager"\nexport const badHostRuntime = [fork, DatabaseSync, sqliteBare, ensureWorkspaceService]\n',
     )
     write(
       "packages/host/src/viewer.ts",
-      'import { readFileSync } from "node:fs"\nexport const badHostViewer = readFileSync\n',
+      'import { createStudioRuntime } from "./runtime.js"\nexport const badHostViewer = async () => [createStudioRuntime, await import("node:fs")]\n',
     )
     write(
       "packages/host/src/react.ts",
@@ -311,7 +313,7 @@ test("catches dependency direction and boundary escape violations", () => {
     )
     write(
       "packages/host/src/agent.ts",
-      'import { randomUUID } from "node:crypto"\nexport const badHostAgent = randomUUID\n',
+      'import fs from "fs"\nimport { randomUUID } from "node:crypto"\nexport const badHostAgent = [fs, randomUUID]\n',
     )
     write(
       "packages/host/src/session.ts",
@@ -376,7 +378,10 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/agent-sdk-ui:node:fs"))
     assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/studio"))
     assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/server"))
+    assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/server/service-manager"))
     assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/cli"))
+    assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/imaging"))
     assert.ok(reasons.includes("@medical-spatial/host:hono"))
     assert.ok(reasons.includes("@medical-spatial/host:@hono/node-server"))
     assert.ok(reasons.includes("@medical-spatial/host:better-sqlite3"))
@@ -385,7 +390,10 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/host:@ui-sdk/core"))
     assert.ok(reasons.includes("@medical-spatial/host:react-dom"))
     assert.ok(reasons.includes("@medical-spatial/host:node:sqlite"))
+    assert.ok(reasons.includes("@medical-spatial/host:sqlite"))
+    assert.ok(reasons.includes("@medical-spatial/host:./runtime.js"))
     assert.ok(reasons.includes("@medical-spatial/host:node:fs"))
+    assert.ok(reasons.includes("@medical-spatial/host:fs"))
     assert.ok(reasons.includes("@medical-spatial/host:node:path"))
     assert.ok(reasons.includes("@medical-spatial/host:node:crypto"))
     assert.ok(reasons.includes("@medical-spatial/host:node:url"))

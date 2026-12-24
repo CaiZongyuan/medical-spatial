@@ -28,6 +28,7 @@ import {
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SERVICE_PROTOCOL_VERSION,
+  SafeIdSchema,
   type ServiceMode,
   SseEventEnvelopeSchema,
   SseResyncSnapshotSchema,
@@ -42,6 +43,7 @@ import {
   ViewSessionRevokeRequestSchema,
   ViewSessionShareRequestSchema,
   ViewShareGrantResponseSchema,
+  WORKSPACE_SCOPE_SENTINEL,
   type WorkspaceEvent,
   exportContractJsonSchemas,
   resolveAuthorizedProjectIds,
@@ -557,6 +559,31 @@ const STUDY_SEGMENTATION_CHILD_PERMISSIONS = [
   SERVICE_PERMISSIONS.ARTIFACT_WRITE,
   SERVICE_PERMISSIONS.ASSET_READ,
 ] as const
+
+const STUDY_SEGMENTATION_TOKEN_TTL_MS = 30 * 60 * 1000
+
+function parseConcreteResourceId(raw: unknown, field: string): string {
+  if (typeof raw !== "string") {
+    throw new CoreStoreError("INVALID_ARGUMENT", `${field} is required.`, {
+      details: { field },
+    })
+  }
+  const trimmed = raw.trim()
+  const parsed = SafeIdSchema.safeParse(trimmed)
+  if (
+    !parsed.success ||
+    trimmed.includes("*") ||
+    trimmed.includes(":") ||
+    trimmed === WORKSPACE_SCOPE_SENTINEL
+  ) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      `${field} must be a concrete resource identifier without wildcards or scope selectors.`,
+      { details: { field } },
+    )
+  }
+  return parsed.data
+}
 
 export function createServerRuntime(options: ServerAppOptions = {}): ServerRuntime {
   const sqlitePath = options.sqlitePath ?? process.env.MS_SQLITE_PATH ?? ":memory:"
@@ -4849,8 +4876,22 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       if (!caseRunner.enabled) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
       }
-      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
-      assertGlobalPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_WRITE)
+      if (
+        (typeof principal.commentGrantId === "string" &&
+          principal.commentGrantId.trim().length > 0) ||
+        Array.isArray(principal.allowedSegments) ||
+        principal.actorId.startsWith("uv-study-segment-")
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is scoped and cannot launch full-project AI segmentation.`,
+          { details: { reason: "SCOPED_PRINCIPAL_FORBIDDEN" } },
+        )
+      }
+      for (const perm of STUDY_SEGMENTATION_CHILD_PERMISSIONS) {
+        assertGlobalPermission(principal, perm)
+      }
 
       const body = (await c.req.json().catch(() => ({}))) as {
         workspaceId?: unknown
@@ -4865,39 +4906,44 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
       const wsIds = workspaceRegistry.listWorkspaceIds()
       const targetWs =
-        typeof body.workspaceId === "string" && body.workspaceId.trim()
-          ? body.workspaceId.trim()
+        body.workspaceId !== undefined && body.workspaceId !== null && body.workspaceId !== ""
+          ? parseConcreteResourceId(body.workspaceId, "workspaceId")
           : wsIds[0]
       if (!targetWs) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "No mounted workspace available for AI segmentation.")
       }
-      assertWorkspacePermission(principal, targetWs, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      for (const perm of STUDY_SEGMENTATION_CHILD_PERMISSIONS) {
+        assertWorkspacePermission(principal, targetWs, perm)
+      }
 
-      if (typeof body.projectId !== "string" || !body.projectId.trim()) {
-        throw new CoreStoreError("INVALID_ARGUMENT", "projectId is required.")
+      const targetProjectId = parseConcreteResourceId(body.projectId, "projectId")
+      for (const perm of STUDY_SEGMENTATION_CHILD_PERMISSIONS) {
+        assertProjectPermission(principal, targetWs, targetProjectId, perm)
       }
-      const targetProjectId = body.projectId.trim()
-      assertProjectPermission(
-        principal,
-        targetWs,
-        targetProjectId,
-        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
-      )
-      if (typeof body.volumeId !== "string" || !body.volumeId.trim()) {
-        throw new CoreStoreError("INVALID_ARGUMENT", "volumeId is required.")
-      }
+      const targetVolumeId = parseConcreteResourceId(body.volumeId, "volumeId")
       if (typeof body.modelId !== "string" || !body.modelId.trim()) {
         throw new CoreStoreError("INVALID_ARGUMENT", "modelId is required.")
       }
 
+      const mounted = workspaceRegistry.getMountedWorkspace(targetWs)
+      if (!mounted.store.getProject(targetProjectId)) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${targetProjectId}" does not exist in workspace "${targetWs}".`,
+          { details: { workspaceId: targetWs, projectId: targetProjectId } },
+        )
+      }
+
+      const nowMs = options.nowMs?.() ?? Date.now()
       const issued = authManager.issueCredential({
         principal: {
-          actorId: `uv-study-segment-${principal.actorId}`,
+          actorId: `uv-study-segment-${principal.actorId}`.slice(0, 128),
           actorType: "service",
           principalKind: "cli",
           allowedWorkspaces: [targetWs],
           allowedProjects: [targetProjectId],
           permissions: [...STUDY_SEGMENTATION_CHILD_PERMISSIONS],
+          expiresAt: new Date(nowMs + STUDY_SEGMENTATION_TOKEN_TTL_MS).toISOString(),
         },
       })
 
@@ -4907,7 +4953,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         job = caseRunner.runStudySegmentation(
           {
             projectId: targetProjectId,
-            volumeId: body.volumeId.trim(),
+            volumeId: targetVolumeId,
             ...(typeof body.volumeRevision === "number" ? { volumeRevision: body.volumeRevision } : {}),
             modelId: body.modelId.trim(),
             ...(typeof body.backend === "string" ? { backend: body.backend.trim() } : {}),

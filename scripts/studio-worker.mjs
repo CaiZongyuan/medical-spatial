@@ -31,16 +31,6 @@ const READ_WRITE_PERMISSIONS = [
   permissions.REVIEW_REJECT,
 ]
 
-const BOOTSTRAP_PERMISSIONS = [
-  permissions.WORKSPACE_READ,
-  permissions.WORKSPACE_WRITE,
-  permissions.PROJECT_READ,
-  permissions.PROJECT_WRITE,
-  permissions.ARTIFACT_READ,
-  permissions.ARTIFACT_WRITE,
-  permissions.ASSET_READ,
-]
-
 function makePhantom() {
   const width = 128
   const depth = 64
@@ -145,8 +135,12 @@ async function findExistingStudy(client) {
   const { totalCount } = await client.projects.list({ limit: 1 })
   if (!totalCount) return null
   const { artifacts } = await client.projects.open(projectId).inspect()
-  const volume = artifacts.find(entry => entry.pinnedRef.id === volumeId)?.pinnedRef
-  const segmentation = artifacts.find(entry => entry.pinnedRef.id === segmentationId)?.pinnedRef
+  const volume =
+    artifacts.find(entry => entry.pinnedRef.id === volumeId && entry.artifact.kind === "volume")?.pinnedRef ??
+    artifacts.find(entry => entry.artifact.kind === "volume")?.pinnedRef
+  const segmentation =
+    artifacts.find(entry => entry.pinnedRef.id === segmentationId && entry.artifact.kind === "segmentation")?.pinnedRef ??
+    artifacts.find(entry => entry.artifact.kind === "segmentation")?.pinnedRef
   if (!volume || !segmentation) return null
   return {
     volumeRef: volume.id + "@" + volume.revision,
@@ -154,7 +148,13 @@ async function findExistingStudy(client) {
   }
 }
 
-async function launch(workspaceDir, parentOrigin, _projectIdArg, accessMode = "readwrite") {
+async function launch(
+  workspaceDir,
+  parentOrigin,
+  _projectIdArg,
+  accessMode = "readwrite",
+  uiMode = "web",
+) {
   const parent = new URL(parentOrigin)
   if (
     !workspaceDir?.trim() ||
@@ -164,19 +164,33 @@ async function launch(workspaceDir, parentOrigin, _projectIdArg, accessMode = "r
     parent.port === "0" ||
     !process.send ||
     !projectId ||
-    (accessMode !== "readonly" && accessMode !== "readwrite")
+    (accessMode !== "readonly" && accessMode !== "readwrite") ||
+    (uiMode !== "web" && uiMode !== "headless")
   ) {
     throw new Error("Invalid launch parameters")
   }
   const readOnly = accessMode === "readonly"
+  const headless = uiMode === "headless"
+  const resolvedWorkspaceDir = resolve(workspaceDir)
+  if (readOnly && !existsSync(join(resolvedWorkspaceDir, "core.sqlite"))) {
+    throw new Error("Read-only workspace has no existing study")
+  }
+
+  let shuttingDown = false
   const shutdown = Promise.withResolvers()
-  process.once("disconnect", shutdown.resolve)
-  process.once("SIGINT", () => shutdown.resolve())
-  process.once("SIGTERM", () => shutdown.resolve())
+  const triggerShutdown = () => {
+    shuttingDown = true
+    shutdown.resolve()
+  }
+  process.once("disconnect", triggerShutdown)
+  process.once("SIGINT", triggerShutdown)
+  process.once("SIGTERM", triggerShutdown)
 
   let service
   let timer
   let server
+  let sessionToken
+  let studyPromise
   // Long-lived Studio event streams would otherwise keep server.close() pending.
   subscribe("http.server.request.start", event => {
     if (service && event.socket.localPort === service.port) server = event.server
@@ -185,12 +199,12 @@ async function launch(workspaceDir, parentOrigin, _projectIdArg, accessMode = "r
     process.env.MS_RESEARCH_EXECUTOR_MODE = "unavailable"
     const defaultWebDir = resolve(import.meta.dirname, "../apps/studio/dist")
     service = await ensureWorkspaceService({
-      workspaceDir: resolve(workspaceDir),
+      workspaceDir: resolvedWorkspaceDir,
       host: "127.0.0.1",
       port: 0,
       mode: "host-managed",
       persistentWorker: true,
-      ...(existsSync(join(defaultWebDir, "index.html")) ? { webDir: defaultWebDir } : {}),
+      ...(headless ? {} : { webDir: defaultWebDir }),
       allowedEmbedOrigins: [parentOrigin],
       allowedImportRoots: [],
       allowedRestoreRoots: [],
@@ -198,8 +212,8 @@ async function launch(workspaceDir, parentOrigin, _projectIdArg, accessMode = "r
     if (!service.isOwner) throw new Error("Workspace busy")
     const origin = service.baseUrl
     const { workspaceId } = service.discovery
-    timer = setTimeout(shutdown.resolve, lifetime)
-    const { token: sessionToken } = service.authManager.issueCredential({
+    timer = setTimeout(triggerShutdown, lifetime)
+    const issued = service.authManager.issueCredential({
       principal: {
         actorId: "studio-operator",
         actorType: "human",
@@ -211,39 +225,32 @@ async function launch(workspaceDir, parentOrigin, _projectIdArg, accessMode = "r
         permissions: readOnly ? READ_ONLY_PERMISSIONS : READ_WRITE_PERMISSIONS,
       },
     })
+    sessionToken = issued.token
     const sessionClient = createClient({ baseUrl: origin, origin, workspaceId, sessionToken })
     const resolveStudy = async () => {
       const existing = await findExistingStudy(sessionClient)
       if (existing) return existing
-      if (!readOnly) return prepareStudy(sessionClient)
-      // Empty workspace in readOnly mode: bootstrap synthetic study with an ephemeral internal token, then revoke immediately.
-      const { token: bootstrapToken } = service.authManager.issueCredential({
-        principal: {
-          actorId: "studio-bootstrap",
-          actorType: "service",
-          principalKind: "cli",
-          allowedWorkspaces: [workspaceId],
-          allowedProjects: [projectId],
-          expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-          permissions: BOOTSTRAP_PERMISSIONS,
-        },
-      })
-      try {
-        const bootstrapClient = createClient({ baseUrl: origin, workspaceId, token: bootstrapToken })
-        return await prepareStudy(bootstrapClient)
-      } finally {
-        service.authManager.revokeToken(bootstrapToken)
+      if (readOnly) {
+        throw new Error("Read-only workspace has no existing study")
       }
+      return prepareStudy(sessionClient)
     }
-    const study = await Promise.race([resolveStudy(), shutdown.promise])
-    if (study) {
+    studyPromise = resolveStudy()
+    // Attach rejection handler so an early shutdown race never surfaces an unhandled rejection.
+    studyPromise.catch(() => {})
+    const study = await Promise.race([studyPromise, shutdown.promise])
+    if (study && !shuttingDown) {
       if (process.connected) process.send({ origin, workspaceId, projectId, ...study, sessionToken })
       await shutdown.promise
     }
   } finally {
     clearTimeout(timer)
+    if (sessionToken) {
+      service?.authManager.revokeToken(sessionToken)
+    }
     const stopped = service?.stop()
     server?.closeAllConnections()
+    await studyPromise?.catch(() => {})
     await stopped
     if (process.connected) process.disconnect()
   }

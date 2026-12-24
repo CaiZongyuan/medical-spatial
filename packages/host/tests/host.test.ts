@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -8,6 +8,41 @@ import { createStudioRuntime } from "../src/runtime.js"
 import { validateSession } from "../src/session.js"
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
+
+function makeSmallNiftiPair() {
+  const width = 8
+  const depth = 4
+  const voxels = width * width * depth
+  const ct = Buffer.alloc(voxels * 2)
+  const mask = Buffer.alloc(voxels)
+  for (let i = 0; i < voxels; i += 1) {
+    ct.writeInt16LE(50, i * 2)
+    mask[i] = i % 7 === 0 ? 1 : 0
+  }
+  const wrap = (data: Buffer, datatype: number, bits: number) => {
+    const header = Buffer.alloc(352)
+    header.writeInt32LE(348)
+    ;[3, width, width, depth, 1, 1, 1, 1].forEach((v, idx) =>
+      header.writeInt16LE(v, 40 + 2 * idx),
+    )
+    header.writeInt16LE(datatype, 70)
+    header.writeInt16LE(bits, 72)
+    ;[1, 1, 1, 2].forEach((v, idx) => header.writeFloatLE(v, 76 + 4 * idx))
+    header.writeFloatLE(352, 108)
+    header.writeFloatLE(1, 112)
+    header[123] = 2
+    header.writeInt16LE(1, 254)
+    header.writeFloatLE(-1, 280)
+    header.writeFloatLE(-1, 300)
+    header.writeFloatLE(2, 320)
+    header.write("n+1", 344)
+    return Buffer.concat([header, data])
+  }
+  return {
+    volume: wrap(ct, 4, 16),
+    mask: wrap(mask, 2, 8),
+  }
+}
 
 describe("host adapter", () => {
   it("projects only slice numbers, with one-based tool arguments", async () => {
@@ -61,124 +96,47 @@ describe("host adapter", () => {
   })
 
   it(
-    "mints a strictly read-only Core credential when readOnly: true so direct Core writes fail closed with HTTP 403",
+    "fails closed without writing to disk on an empty workspace when readOnly: true, and enforces Core HTTP 403 on populated demo and custom-named studies",
     async () => {
+      const parentOrigin = "http://127.0.0.1:43201"
+
+      // 1. Genuinely empty workspace with readOnly: true MUST fail closed with ZERO disk writes
+      const emptyDir = mkdtempSync(join(tmpdir(), "ms-host-ro-empty-"))
+      cleanups.push(() => rmSync(emptyDir, { recursive: true, force: true }))
+      const emptyRuntime = createStudioRuntime({ root: REPO_ROOT, projectId: "host-ro-empty" })
+      cleanups.push(() => emptyRuntime.shutdown())
+      await expect(
+        emptyRuntime.open({
+          workspaceDir: emptyDir,
+          parentOrigin,
+          readOnly: true,
+          headless: true,
+        }),
+      ).rejects.toThrow()
+      expect(readdirSync(emptyDir)).toEqual([])
+
+      // 2. Populated workspace: initialize once via readOnly: false, then reopen with readOnly: true
       const wsDir = mkdtempSync(join(tmpdir(), "ms-host-ro-ws-"))
       cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }))
 
       const runtime = createStudioRuntime({ root: REPO_ROOT, projectId: "host-ro-test" })
       cleanups.push(() => runtime.shutdown())
 
-      const parentOrigin = "http://127.0.0.1:43201"
-      const session = await runtime.acquire({
+      // Default (headless: false) must NOT silently omit webDir when Studio bundle is absent
+      if (!existsSync(join(REPO_ROOT, "apps/studio/dist/index.html"))) {
+        await expect(
+          runtime.open({ workspaceDir: wsDir, parentOrigin }),
+        ).rejects.toThrow()
+      }
+
+      // Populate study in read-write mode (headless: true), and verify write access works
+      const rwSession = await runtime.open({
         workspaceDir: wsDir,
         parentOrigin,
-        readOnly: true,
+        readOnly: false,
+        headless: true,
       })
-
-      // Re-opening the same workspace with a different readOnly mode must fail closed
-      await expect(
-        runtime.open({ workspaceDir: wsDir, parentOrigin, readOnly: false }),
-      ).rejects.toThrow(/already bound/i)
-
-      const authHeaders = {
-        Origin: session.origin,
-        "X-MS-Session": session.sessionToken,
-        "Content-Type": "application/json",
-      }
-      const [volId, volRev] = session.volumeRef.split("@")
-      const [segId, segRevRaw] = session.segmentationRef.split("@")
-
-      // Positive read check proves the browser session credential is valid and authenticated
-      const readResp = await fetch(
-        `${session.origin}/v1/artifacts/${encodeURIComponent(volId!)}/revisions/${encodeURIComponent(volRev!)}?workspaceId=${encodeURIComponent(session.workspaceId)}&projectId=${encodeURIComponent(session.projectId)}`,
-        {
-          method: "GET",
-          headers: {
-            Origin: session.origin,
-            "X-MS-Session": session.sessionToken,
-          },
-        },
-      )
-      expect(readResp.status).toBe(200)
-
-      // Direct Core writes MUST fail closed with HTTP 403 PERMISSION_DENIED
-      const projectCreateResp = await fetch(
-        `${session.origin}/v1/workspaces/${encodeURIComponent(session.workspaceId)}/projects`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            projectId: "ro-denied-proj",
-            name: "Should Be Rejected",
-          }),
-        },
-      )
-      expect(projectCreateResp.status).toBe(403)
-      const projectCreateBody = (await projectCreateResp.json()) as {
-        error: { code: string }
-      }
-      expect(projectCreateBody.error.code).toBe("PERMISSION_DENIED")
-
-      const draftCreateResp = await fetch(`${session.origin}/v1/operations/draft.create`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          workspaceId: session.workspaceId,
-          projectId: session.projectId,
-          idempotencyKey: "k-ro-draft-create",
-          input: {
-            base: { id: segId, revision: Number(segRevRaw) },
-          },
-        }),
-      })
-      expect(draftCreateResp.status).toBe(403)
-      const draftCreateBody = (await draftCreateResp.json()) as {
-        error: { code: string }
-      }
-      expect(draftCreateBody.error.code).toBe("PERMISSION_DENIED")
-
-      const reviewApproveResp = await fetch(
-        `${session.origin}/v1/operations/review.approve`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            workspaceId: session.workspaceId,
-            projectId: session.projectId,
-            idempotencyKey: "k-ro-review-approve",
-            input: {
-              reviewId: "rev-nonexistent",
-              comment: "Should fail closed",
-            },
-          }),
-        },
-      )
-      expect(reviewApproveResp.status).toBe(403)
-      const reviewApproveBody = (await reviewApproveResp.json()) as {
-        error: { code: string }
-      }
-      expect(reviewApproveBody.error.code).toBe("PERMISSION_DENIED")
-
-      const uploadResp = await fetch(`${session.origin}/v1/uploads`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          workspaceId: session.workspaceId,
-          projectId: session.projectId,
-        }),
-      })
-      expect(uploadResp.status).toBe(403)
-      const uploadBody = (await uploadResp.json()) as {
-        error: { code: string }
-      }
-      expect(uploadBody.error.code).toBe("PERMISSION_DENIED")
-
-      runtime.release(wsDir, session.leaseId)
-      await runtime.close(wsDir)
-
-      // Default (readOnly: false) still grants write access on the same workspace
-      const rwSession = await runtime.open({ workspaceDir: wsDir, parentOrigin })
+      const [segId, segRevRaw] = rwSession.segmentationRef.split("@")
       const rwDraftResp = await fetch(`${rwSession.origin}/v1/operations/draft.create`, {
         method: "POST",
         headers: {
@@ -196,7 +154,202 @@ describe("host adapter", () => {
         }),
       })
       expect(rwDraftResp.status).toBe(200)
+      await runtime.close(wsDir)
+
+      // Reopen populated workspace in strictly readOnly: true mode (ZERO write credentials minted)
+      const session = await runtime.acquire({
+        workspaceDir: wsDir,
+        parentOrigin,
+        readOnly: true,
+        headless: true,
+      })
+
+      // Re-opening OR acquiring the same workspace with a different readOnly mode must fail closed
+      await expect(
+        runtime.open({ workspaceDir: wsDir, parentOrigin, readOnly: false, headless: true }),
+      ).rejects.toThrow(/already bound/i)
+      await expect(
+        runtime.acquire({ workspaceDir: wsDir, parentOrigin, readOnly: false, headless: true }),
+      ).rejects.toThrow(/already bound/i)
+
+      const authHeaders = {
+        Origin: session.origin,
+        "X-MS-Session": session.sessionToken,
+        "Content-Type": "application/json",
+      }
+      const [volId, volRev] = session.volumeRef.split("@")
+
+      // Positive read check proves the browser session credential is valid and authenticated
+      const readResp = await fetch(
+        `${session.origin}/v1/artifacts/${encodeURIComponent(volId!)}/revisions/${encodeURIComponent(volRev!)}?workspaceId=${encodeURIComponent(session.workspaceId)}&projectId=${encodeURIComponent(session.projectId)}`,
+        {
+          method: "GET",
+          headers: {
+            Origin: session.origin,
+            "X-MS-Session": session.sessionToken,
+          },
+        },
+      )
+      expect(readResp.status).toBe(200)
+
+      // Direct Core writes MUST fail closed with HTTP 403 PERMISSION_DENIED
+      const writeChecks: Array<{ label: string; url: string; body: Record<string, unknown> }> = [
+        {
+          label: "project.create",
+          url: `${session.origin}/v1/workspaces/${encodeURIComponent(session.workspaceId)}/projects`,
+          body: { projectId: "ro-denied-proj", name: "Should Be Rejected" },
+        },
+        {
+          label: "draft.create",
+          url: `${session.origin}/v1/operations/draft.create`,
+          body: {
+            workspaceId: session.workspaceId,
+            projectId: session.projectId,
+            idempotencyKey: "k-ro-draft-create",
+            input: { base: { id: segId, revision: Number(segRevRaw) } },
+          },
+        },
+        {
+          label: "review.approve",
+          url: `${session.origin}/v1/operations/review.approve`,
+          body: {
+            workspaceId: session.workspaceId,
+            projectId: session.projectId,
+            idempotencyKey: "k-ro-review-approve",
+            input: { reviewId: "rev-nonexistent", comment: "Should fail closed" },
+          },
+        },
+        {
+          label: "uploads.createSession",
+          url: `${session.origin}/v1/uploads`,
+          body: { workspaceId: session.workspaceId, projectId: session.projectId },
+        },
+      ]
+      for (const check of writeChecks) {
+        const resp = await fetch(check.url, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify(check.body),
+        })
+        expect(resp.status, `Expected 403 for ${check.label}`).toBe(403)
+        const body = (await resp.json()) as { error: { code: string } }
+        expect(body.error.code).toBe("PERMISSION_DENIED")
+      }
+
+      runtime.release(wsDir, session.leaseId)
+      await runtime.close(wsDir)
+
+      // 3. Non-demo-named real study in a populated workspace is discovered cleanly in readOnly: true mode
+      const customWsDir = mkdtempSync(join(tmpdir(), "ms-host-ro-custom-"))
+      cleanups.push(() => rmSync(customWsDir, { recursive: true, force: true }))
+      const customProjectId = "clinical-liver-case"
+      const customRuntime = createStudioRuntime({ root: REPO_ROOT, projectId: customProjectId })
+      cleanups.push(() => customRuntime.shutdown())
+
+      // Seed workspace with custom non-demo volume & segmentation IDs via ensureWorkspaceService + public HTTP API
+      const { ensureWorkspaceService } = await import(
+        "../../../apps/server/dist/service-manager.js"
+      )
+      const { SERVICE_PERMISSIONS } = await import(
+        "../../../packages/contracts/dist/index.js"
+      )
+      const { createClient } = await import(
+        "../../../packages/sdk/dist/index.js"
+      )
+      const seedSvc = await ensureWorkspaceService({
+        workspaceDir: customWsDir,
+        host: "127.0.0.1",
+        port: 0,
+        mode: "standalone",
+        persistentWorker: true,
+        initialCredentials: [
+          {
+            principal: {
+              actorId: "seed-clinician",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-custom-ro"],
+              allowedProjects: [customProjectId],
+              permissions: Object.values(SERVICE_PERMISSIONS),
+            },
+          },
+        ],
+        workspaceId: "ws-custom-ro",
+      })
+      if (!seedSvc.isOwner) throw new Error("Expected owned seed workspace")
+      try {
+        const seedClient = createClient({
+          baseUrl: seedSvc.baseUrl,
+          token: seedSvc.issuedCredentials[0]!.token,
+          workspaceId: "ws-custom-ro",
+        })
+        await seedClient.projects.create({
+          projectId: customProjectId,
+          name: "Clinical Liver Case",
+          idempotencyKey: "k-custom-proj",
+        })
+        const proj = seedClient.projects.open(customProjectId)
+        const pair = makeSmallNiftiPair()
+        const uploadFile = async (fileName: string, data: Buffer) => {
+          const { uploadSessionId } = await seedClient.uploads.createSession({
+            projectId: customProjectId,
+          })
+          await seedClient.uploads.uploadFile(uploadSessionId, {
+            projectId: customProjectId,
+            fileName,
+            data,
+            mediaType: "application/octet-stream",
+          })
+          return { kind: "upload" as const, uploadId: uploadSessionId, fileName }
+        }
+        const volRes = await proj.nifti.importVolume({
+          source: await uploadFile("ct_liver_01.nii", pair.volume),
+          volumeArtifactId: "ct-liver-01",
+          name: "Clinical Liver CT",
+          intensityUnit: "HU",
+          idempotencyKey: "k-custom-vol",
+        })
+        await proj.nifti.importMask({
+          source: await uploadFile("seg_liver_01.nii", pair.mask),
+          referenceVolume: volRes.volume,
+          segmentationArtifactId: "seg-liver-01",
+          name: "Clinical Liver Mask",
+          segments: [{ segmentId: "seg-liver", label: "Liver", labelValue: 1 }],
+          idempotencyKey: "k-custom-seg",
+        })
+      } finally {
+        await seedSvc.stop()
+      }
+
+      const customRoSession = await customRuntime.acquire({
+        workspaceDir: customWsDir,
+        parentOrigin,
+        readOnly: true,
+        headless: true,
+      })
+      expect(customRoSession.volumeRef).toBe("ct-liver-01@1")
+      expect(customRoSession.segmentationRef).toBe("seg-liver-01@1")
+
+      const customWriteResp = await fetch(
+        `${customRoSession.origin}/v1/operations/draft.create`,
+        {
+          method: "POST",
+          headers: {
+            Origin: customRoSession.origin,
+            "X-MS-Session": customRoSession.sessionToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            workspaceId: customRoSession.workspaceId,
+            projectId: customRoSession.projectId,
+            idempotencyKey: "k-custom-ro-draft",
+            input: { base: { id: "seg-liver-01", revision: 1 } },
+          }),
+        },
+      )
+      expect(customWriteResp.status).toBe(403)
+      customRuntime.release(customWsDir, customRoSession.leaseId)
     },
-    60_000,
+    90_000,
   )
 })

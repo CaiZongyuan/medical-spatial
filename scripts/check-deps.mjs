@@ -1,6 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { builtinModules } from "node:module"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+
+const BARE_NODE_BUILTINS = new Set([
+  "sqlite",
+  ...builtinModules.map((mod) => mod.replace(/^node:/, "")),
+])
 
 const WORKSPACE_ROOT_DIRS = ["packages", "apps", "integrations"]
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".js", ".mjs"])
@@ -122,12 +128,11 @@ const FORBIDDEN_RULES = {
     /^node:/,
   ],
   host: [
-    /^@medical-spatial\/studio$/,
-    /^@medical-spatial\/server$/,
-    /^@medical-spatial\/core$/,
+    /^@medical-spatial\/(?!contracts(\/|$))/,
     /^hono(\/|$)/,
     /^@hono\//,
     /^node:sqlite$/,
+    /^sqlite$/,
     /^better-sqlite3$/,
     /^@cornerstonejs\//,
     /^@earendil-works\//,
@@ -270,10 +275,11 @@ export function checkWorkspaceDependencies(rootDir) {
       const text = readFileSync(file, "utf8")
       const relFile = relative(rootDir, file).replaceAll("\\", "/")
       const relFromSrc = relative(srcDir, file).replaceAll("\\", "/")
-      const fileForbidden =
+      const isHostBrowserEntry =
         pkg.name === "@medical-spatial/host" && relFromSrc !== "runtime.ts"
-          ? [...forbidden, /^node:/]
-          : forbidden
+      const fileForbidden = isHostBrowserEntry
+        ? [...forbidden, /^node:/]
+        : forbidden
       for (const spec of extractImports(text)) {
         if (spec.startsWith(".")) {
           const target = resolve(dirname(file), spec)
@@ -285,7 +291,29 @@ export function checkWorkspaceDependencies(rootDir) {
               specifier: spec,
               reason: `Relative import "${spec}" escapes workspace package boundary`,
             })
+          } else if (isHostBrowserEntry) {
+            const relTargetFromSrc = relative(srcDir, target)
+              .replaceAll("\\", "/")
+              .replace(/\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/, "")
+            if (relTargetFromSrc === "runtime") {
+              violations.push({
+                package: pkg.name,
+                location: relFile,
+                specifier: spec,
+                reason: `Browser entry "${relFile}" in ${pkg.name} must not import Node runtime module "${spec}"`,
+              })
+            }
           }
+          continue
+        }
+
+        if (isHostBrowserEntry && BARE_NODE_BUILTINS.has(spec.split("/")[0])) {
+          violations.push({
+            package: pkg.name,
+            location: relFile,
+            specifier: spec,
+            reason: `Forbidden Node built-in import "${spec}" in browser entry ${relFile}`,
+          })
           continue
         }
 

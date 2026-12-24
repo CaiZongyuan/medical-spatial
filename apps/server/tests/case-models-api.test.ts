@@ -231,11 +231,37 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
     expect(resp.status).toBe(404)
   })
 
-  it("never leaks local filesystem paths in GET /v1/cases/models or POST /v1/cases/models/config while preserving internal weights resolution", async () => {
+  it("never leaks local filesystem paths in GET /v1/cases/models, POST /v1/cases/models/config, or job messages while validating inputs and preserving internal weights resolution", async () => {
     const bundlesDir = mkdtempSync(join(tmpdir(), "ms-case-bundles-leak-"))
     const weightsDir = mkdtempSync(join(tmpdir(), "ms-case-weights-leak-"))
+    const caseRoot = mkdtempSync(join(tmpdir(), "ms-case-models-msg-"))
     cleanups.push(() => rmSync(bundlesDir, { recursive: true, force: true }))
     cleanups.push(() => rmSync(weightsDir, { recursive: true, force: true }))
+    cleanups.push(() => rmSync(caseRoot, { recursive: true, force: true }))
+
+    mkdirSync(join(caseRoot, "scripts"), { recursive: true })
+    writeFileSync(
+      join(caseRoot, "registry.json"),
+      JSON.stringify({
+        cases: [
+          {
+            id: "msg-case",
+            title: "Msg Case",
+            organ: "Liver",
+            modality: "CT",
+            source: "synthetic",
+            summary: "Test stub",
+            scripts: [],
+          },
+        ],
+      }),
+      "utf8",
+    )
+    writeFileSync(
+      join(caseRoot, "scripts", "download_model_weights.py"),
+      "import sys\nsys.exit(0)\n",
+      "utf8",
+    )
 
     // Place a sentinel weights file inside weightsDir to prove internal resolution still uses it
     const dsDir = join(weightsDir, "Dataset008_HepaticVessel", "fold_0")
@@ -244,6 +270,7 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
 
     const runtime = createServerRuntime({
       persistentWorker: false,
+      caseRoots: [caseRoot],
       caseBundlesDir: bundlesDir,
     })
     cleanups.push(() => runtime.close())
@@ -256,12 +283,6 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
       body: JSON.stringify({
         atlasDir: winAtlasDir,
         weightsDir,
-        modelEndpoint: "C:\\Users\\clinician\\secret-endpoint",
-        modelPresets: {
-          liver_vessels: {
-            note: "Local override at /Users/clinician/notes.txt",
-          },
-        },
       }),
     })
     expect(postResp.status).toBe(200)
@@ -286,6 +307,31 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
     expect(
       postBody.data.models.find((m) => m.id === "liver_vessels")?.weightsReady,
     ).toBe(true)
+
+    // Reject invalid backend/device/defaultModelId and local-path modelEndpoint / preset strings
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      { backend: "C:\\Users\\evil\\backend" },
+      { device: "tpu" },
+      { defaultModelId: "nonexistent_model" },
+      { modelEndpoint: "C:\\Users\\clinician\\secret-endpoint" },
+      { modelEndpoint: "D:/datasets/endpoint" },
+      { modelEndpoint: "file:///D:/weights/model.pth" },
+      { modelEndpoint: "http://127.0.0.1:8080/infer?dir=D:\\weights" },
+      { modelEndpoint: "http://127.0.0.1:8080/infer?dir=/Volumes/Secret/weights" },
+      { modelPresets: { liver_vessels: { note: "Local override at /Users/clinician/notes.txt" } } },
+      { modelPresets: { liver_vessels: { displayName: "Model at /mnt/c/Users/secret" } } },
+      { backendLabels: { totalsegmentator: "Engine D:/local/weights" } },
+    ]
+    for (const payload of invalidPayloads) {
+      const badResp = await runtime.app.request("/v1/cases/models/config", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      })
+      expect(badResp.status, `Expected 400 for ${JSON.stringify(payload)}`).toBe(400)
+      const badRaw = await badResp.text()
+      expect(containsLocalFilesystemPath(badRaw)).toBe(false)
+    }
 
     // Subsequent GET /v1/cases/models must also remain leak-free and keep weightsReady: true
     const getResp = await runtime.app.request("/v1/cases/models", {
@@ -312,23 +358,70 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
       getBody.data.models.find((m) => m.id === "liver_vessels")?.weightsReady,
     ).toBe(true)
 
-    // POSIX absolute paths must also be redacted/omitted
-    const posixResp = await runtime.app.request("/v1/cases/models/config", {
+    // Pre-existing dirty workbench-config.json on disk with local paths (forward-slash, file://, /Volumes, /mnt)
+    // must be redacted across GET /v1/cases/models AND job messages (HTTP 202 + GET /v1/cases/jobs)
+    writeFileSync(
+      join(bundlesDir, "workbench-config.json"),
+      JSON.stringify({
+        backend: "totalsegmentator",
+        task: "liver_and_lesions",
+        device: "auto",
+        defaultModelId: "liver_vessels",
+        autoReconstruct3d: true,
+        modelEndpoint: "file:///D:/secret/endpoint",
+        atlasDir: "/Volumes/ClinicalDrive/liver-atlas",
+        weightsDir: "/mnt/c/Users/researcher/weights",
+        backendLabels: {
+          totalsegmentator: "GPU Engine D:/secret/gpu",
+        },
+        modelPresets: {
+          liver_vessels: {
+            displayName: "Liver Model /mnt/secret/weights",
+            note: "Path at ?dir=D:\\secret\\notes",
+          },
+        },
+      }),
+      "utf8",
+    )
+
+    const dirtyGetResp = await runtime.app.request("/v1/cases/models", {
+      method: "GET",
+      headers,
+    })
+    expect(dirtyGetResp.status).toBe(200)
+    const dirtyGetRaw = await dirtyGetResp.text()
+    expect(containsLocalFilesystemPath(dirtyGetRaw)).toBe(false)
+    expect(dirtyGetRaw).not.toContain("/Volumes/ClinicalDrive")
+    expect(dirtyGetRaw).not.toContain("/mnt/secret")
+    expect(dirtyGetRaw).not.toContain("D:/secret")
+
+    // Download job message MUST NOT leak the dirty displayName from disk
+    const dlResp = await runtime.app.request("/v1/cases/models/download", {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        atlasDir: "/home/researcher/liver-atlas",
-        weightsDir: "/Users/researcher/.totalseg/weights",
-      }),
+      body: JSON.stringify({ modelId: "liver_vessels" }),
     })
-    expect(posixResp.status).toBe(200)
-    const posixRaw = await posixResp.text()
-    expect(containsLocalFilesystemPath(posixRaw)).toBe(false)
-    expect(posixRaw).not.toContain("/home/researcher")
-    expect(posixRaw).not.toContain("/Users/researcher")
+    expect(dlResp.status).toBe(202)
+    const dlRaw = await dlResp.text()
+    expect(containsLocalFilesystemPath(dlRaw)).toBe(false)
+    expect(dlRaw).not.toContain("/mnt/secret")
+    const dlBody = JSON.parse(dlRaw) as { data: { jobId: string } }
+    await runtime.app.request(`/v1/cases/jobs/${dlBody.data.jobId}/cancel`, {
+      method: "POST",
+      headers,
+    })
+
+    const jobsResp = await runtime.app.request("/v1/cases/jobs", {
+      method: "GET",
+      headers,
+    })
+    expect(jobsResp.status).toBe(200)
+    const jobsRaw = await jobsResp.text()
+    expect(containsLocalFilesystemPath(jobsRaw)).toBe(false)
+    expect(jobsRaw).not.toContain("/mnt/secret")
   })
 
-  it("enforces project authorization on POST /v1/cases/models/segment and narrows the child service token to least privilege", async () => {
+  it("enforces project authorization, permission completeness, scoped-principal denial, wildcard rejection, TTL, revocation, and narrowed child token on POST /v1/cases/models/segment", async () => {
     const wsDir = mkdtempSync(join(tmpdir(), "ms-seg-auth-ws-"))
     const bundlesDir = mkdtempSync(join(tmpdir(), "ms-seg-auth-bundles-"))
     const caseRoot = mkdtempSync(join(tmpdir(), "ms-seg-auth-cases-"))
@@ -373,6 +466,7 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
     })
 
     const adminHeaders = issueAdminHeaders(runtime, [mounted.workspaceId])
+    const volumeAssetIds: Record<string, string> = {}
     for (const [projId, volId] of [
       ["proj-a", "vol-a"],
       ["proj-b", "vol-b"],
@@ -414,7 +508,27 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
         },
       )
       expect(vResp.status).toBe(201)
+      const vBody = (await vResp.json()) as {
+        data: { asset?: { assetId: string } }
+      }
+      if (vBody.data.asset?.assetId) {
+        volumeAssetIds[projId] = vBody.data.asset.assetId
+      }
     }
+
+    // Also enqueue one Core job on proj-a so we can prove the narrowed child token can poll GET /v1/jobs/:jobId
+    const coreJobResp = await runtime.app.request("/v1/operations/probe.asyncCompute", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        workspaceId: mounted.workspaceId,
+        projectId: "proj-a",
+        idempotencyKey: "k-probe-job-a",
+        input: { seed: "seg-auth-job", byteCount: 32, delayMs: 0 },
+      }),
+    })
+    expect(coreJobResp.status).toBe(202)
+    const coreJobBody = (await coreJobResp.json()) as { jobId: string }
 
     const scopedCred = runtime.authManager.issueCredential({
       principal: {
@@ -437,6 +551,60 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
       Authorization: `Bearer ${scopedCred.token}`,
       "Content-Type": "application/json",
     }
+
+    // Issue callers missing ARTIFACT_READ, missing ASSET_READ, carrying commentGrantId (with FULL_PERMS), and carrying allowedSegments
+    const missingArtifactRead = runtime.authManager.issueCredential({
+      principal: {
+        actorId: "write-only-no-art-read",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: [mounted.workspaceId],
+        allowedProjects: ["proj-a"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+          SERVICE_PERMISSIONS.ASSET_READ,
+        ],
+      },
+    })
+    const missingAssetRead = runtime.authManager.issueCredential({
+      principal: {
+        actorId: "write-only-no-asset-read",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: [mounted.workspaceId],
+        allowedProjects: ["proj-a"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+        ],
+      },
+    })
+    const grantScopedCaller = runtime.authManager.issueCredential({
+      principal: {
+        actorId: "agent-ask-fullperms",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: [mounted.workspaceId],
+        allowedProjects: ["proj-a"],
+        permissions: Object.values(SERVICE_PERMISSIONS),
+        commentGrantId: "cgrant-ask-1",
+      },
+    })
+    const segmentScopedCaller = runtime.authManager.issueCredential({
+      principal: {
+        actorId: "agent-seg-scoped",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: [mounted.workspaceId],
+        allowedProjects: ["proj-a"],
+        permissions: Object.values(SERVICE_PERMISSIONS),
+        allowedSegments: ["seg-tumor"],
+      },
+    })
 
     const mintedChildren: Array<{ token: string; principal: AuthPrincipal }> = []
     const origIssue = runtime.authManager.issueCredential.bind(runtime.authManager)
@@ -462,12 +630,62 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
       }),
     })
     expect(crossResp.status).toBe(403)
-    const crossBody = (await crossResp.json()) as {
-      ok: boolean
-      error: { code: string }
+    expect(((await crossResp.json()) as { error: { code: string } }).error.code).toBe("PERMISSION_DENIED")
+
+    // 2. Callers missing ARTIFACT_READ / ASSET_READ or carrying commentGrantId / allowedSegments MUST get 403
+    for (const [label, token] of [
+      ["missing ARTIFACT_READ", missingArtifactRead.token],
+      ["missing ASSET_READ", missingAssetRead.token],
+      ["commentGrantId", grantScopedCaller.token],
+      ["allowedSegments", segmentScopedCaller.token],
+    ] as const) {
+      const r = await runtime.app.request("/v1/cases/models/segment", {
+        method: "POST",
+        headers: {
+          Host: "127.0.0.1:43101",
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          workspaceId: mounted.workspaceId,
+          projectId: "proj-a",
+          volumeId: "vol-a",
+          modelId: "liver_vessels",
+          backend: "heuristic-smoke",
+        }),
+      })
+      expect(r.status, `Expected 403 for ${label}`).toBe(403)
+      expect(((await r.json()) as { error: { code: string } }).error.code).toBe("PERMISSION_DENIED")
     }
-    expect(crossBody.ok).toBe(false)
-    expect(crossBody.error.code).toBe("PERMISSION_DENIED")
+
+    // 3. Wildcard / selector projectId MUST be rejected with 400; non-existent project MUST return 404
+    for (const badProjectId of ["*", `${mounted.workspaceId}:*`, "__workspace__"]) {
+      const r = await runtime.app.request("/v1/cases/models/segment", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          workspaceId: mounted.workspaceId,
+          projectId: badProjectId,
+          volumeId: "vol-a",
+          modelId: "liver_vessels",
+          backend: "heuristic-smoke",
+        }),
+      })
+      expect(r.status, `Expected 400 for projectId=${badProjectId}`).toBe(400)
+    }
+
+    const missingProjResp = await runtime.app.request("/v1/cases/models/segment", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        workspaceId: mounted.workspaceId,
+        projectId: "proj-does-not-exist",
+        volumeId: "vol-a",
+        modelId: "liver_vessels",
+        backend: "heuristic-smoke",
+      }),
+    })
+    expect(missingProjResp.status).toBe(404)
     expect(mintedChildren).toHaveLength(0)
 
     const jobsAfterDenied = await runtime.app.request("/v1/cases/jobs", {
@@ -480,11 +698,42 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
     }
     expect(jobsBody.data.jobs).toHaveLength(0)
 
-    // 2. Authorized project launches segmentation with strictly narrowed, single-project child token
+    // 4. Synchronous failure (unknown modelId) MUST revoke the minted child token immediately
+    const badModelResp = await runtime.app.request("/v1/cases/models/segment", {
+      method: "POST",
+      headers: scopedHeaders,
+      body: JSON.stringify({
+        workspaceId: mounted.workspaceId,
+        projectId: "proj-a",
+        volumeId: "vol-a",
+        modelId: "nonexistent-model-id",
+        backend: "heuristic-smoke",
+      }),
+    })
+    expect(badModelResp.status).toBe(400)
+    expect(mintedChildren).toHaveLength(1)
+    const revokedToken = mintedChildren.pop()!.token
+    const afterSyncFailRead = await runtime.app.request(
+      `/v1/artifacts/vol-a/revisions/1?workspaceId=${mounted.workspaceId}&projectId=proj-a`,
+      {
+        method: "GET",
+        headers: {
+          Host: "127.0.0.1:43101",
+          Authorization: `Bearer ${revokedToken}`,
+        },
+      },
+    )
+    expect(afterSyncFailRead.status).toBe(401)
+
+    // 5. Authorized project launches segmentation with strictly narrowed, bounded-TTL, single-project child token
     const origRevoke = runtime.authManager.revokeToken.bind(runtime.authManager)
+    const revokedTokens: string[] = []
     const revokeSpy = vi
       .spyOn(runtime.authManager, "revokeToken")
-      .mockImplementation(() => true)
+      .mockImplementation((tok) => {
+        revokedTokens.push(tok)
+        return true
+      })
     cleanups.push(() => {
       revokeSpy.mockRestore()
       for (const child of mintedChildren) {
@@ -492,6 +741,7 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
       }
     })
 
+    const beforeLaunchMs = Date.now()
     const okResp = await runtime.app.request("/v1/cases/models/segment", {
       method: "POST",
       headers: scopedHeaders,
@@ -515,9 +765,14 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
 
     expect(mintedChildren).toHaveLength(1)
     const child = mintedChildren[0]!
+    expect(revokedTokens).toContain(child.token)
     expect(child.principal.actorType).toBe("service")
     expect(child.principal.allowedWorkspaces).toEqual([mounted.workspaceId])
     expect(child.principal.allowedProjects).toEqual(["proj-a"])
+    expect(child.principal.expiresAt).toBeDefined()
+    const ttlMs = Date.parse(child.principal.expiresAt!) - beforeLaunchMs
+    expect(ttlMs).toBeGreaterThan(0)
+    expect(ttlMs).toBeLessThanOrEqual(30 * 60 * 1000 + 5000)
     expect(child.principal.permissions).not.toContain(SERVICE_PERMISSIONS.REVIEW_APPROVE)
     expect(child.principal.permissions).not.toContain(SERVICE_PERMISSIONS.REVIEW_REJECT)
     expect(child.principal.permissions).not.toContain(SERVICE_PERMISSIONS.WORKSPACE_ADMIN)
@@ -530,7 +785,7 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
       "Content-Type": "application/json",
     }
 
-    // Child token MUST be denied privileged operations (review.approve, review.reject, exec.decideAuthorization, export, admin, project create)
+    // Child token MUST be denied privileged operations AND recursive /v1/cases/models/segment
     const deniedCalls: Array<{ path: string; body: Record<string, unknown> }> = [
       {
         path: "/v1/operations/review.approve",
@@ -580,6 +835,15 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
         path: `/v1/workspaces/${mounted.workspaceId}/projects`,
         body: { projectId: "proj-c", name: "Unauthorized Project" },
       },
+      {
+        path: "/v1/cases/models/segment",
+        body: {
+          workspaceId: mounted.workspaceId,
+          projectId: "proj-a",
+          volumeId: "vol-a",
+          modelId: "liver_vessels",
+        },
+      },
     ]
 
     for (const call of deniedCalls) {
@@ -610,12 +874,29 @@ describe("Built-in uv AI runtime & multi-organ model registry API", () => {
     })
     expect(siblingUpload.status).toBe(403)
 
-    // Child token CAN still read volume and stage uploads for its authorized project proj-a
+    // Child token CAN read volume metadata, read volume asset bytes, poll Core jobs, and stage uploads for proj-a
     const ownRead = await runtime.app.request(
       `/v1/artifacts/vol-a/revisions/1?workspaceId=${mounted.workspaceId}&projectId=proj-a`,
       { method: "GET", headers: childHeaders },
     )
     expect(ownRead.status).toBe(200)
+    const ownReadBody = (await ownRead.json()) as {
+      data: { assets: Array<{ assetId: string }> }
+    }
+    const volAAssetId = volumeAssetIds["proj-a"] ?? ownReadBody.data.assets[0]?.assetId
+    expect(volAAssetId).toBeTruthy()
+
+    const ownAssetRead = await runtime.app.request(
+      `/v1/assets/${encodeURIComponent(volAAssetId!)}?workspaceId=${mounted.workspaceId}&projectId=proj-a`,
+      { method: "GET", headers: childHeaders },
+    )
+    expect(ownAssetRead.status).toBe(200)
+
+    const ownJobPoll = await runtime.app.request(
+      `/v1/jobs/${encodeURIComponent(coreJobBody.jobId)}?workspaceId=${mounted.workspaceId}`,
+      { method: "GET", headers: childHeaders },
+    )
+    expect(ownJobPoll.status).toBe(200)
 
     const ownUpload = await runtime.app.request("/v1/uploads", {
       method: "POST",
