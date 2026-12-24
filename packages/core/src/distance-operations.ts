@@ -9,6 +9,7 @@ import {
   type ArtifactKind,
   type ArtifactRef,
   type AuthPrincipal,
+  type CommentRoiPolygonConstraint,
   CtVolumePayloadSchema,
   type DistanceDiagnostic,
   type DistanceEndpointRecord,
@@ -20,10 +21,13 @@ import {
   type DistanceStaleSource,
   type MeshPayload,
   MeshPayloadSchema,
+  NiftiSegmentationPayloadSchema,
   NiftiVolumePayloadSchema,
   POINT_LANDMARK_ANNOTATION_KIND,
   type PointLandmarkAnnotationPayload,
   PointLandmarkAnnotationPayloadSchema,
+  type RegularGrid,
+  RegularGridSchema,
   type RevisionRecord,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
@@ -48,6 +52,12 @@ import {
   type WorkerSpatialDistanceSurfaceData,
   type WorkerSpatialDistanceSurfacePayload,
 } from "@medical-spatial/contracts"
+import { worldLPSToVoxel } from "@medical-spatial/spatial"
+import {
+  type EffectiveEditGrantScope,
+  assertCommentGrantAuthorizedInAuthHook,
+  resolveAndEnforceEditGrantScope,
+} from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
 import {
   type CoreResourceBudget,
@@ -56,6 +66,7 @@ import {
   resolveCoreResourceBudget,
 } from "./operation-registry.js"
 import { assetDiskPath } from "./paths.js"
+import { resolveEffectivePrincipalForGrant } from "./run-operations.js"
 import type {
   StagedCasFileInput,
   StoreFaultHooks,
@@ -180,6 +191,213 @@ function assertRawArtifactIdOwnedByProject(
         },
       },
     )
+  }
+}
+
+function assertGrantArtifactOverwriteAllowed(
+  store: WorkspaceStore,
+  projectId: string,
+  grantId: string,
+  rawArtifactId: unknown,
+  label: string,
+): void {
+  if (typeof rawArtifactId !== "string" || rawArtifactId.trim().length === 0) {
+    return
+  }
+  const artId = rawArtifactId.trim()
+  const existing = store.getArtifact(artId)
+  if (!existing || existing.projectId !== projectId) return
+  const latestRev = store.getRevision({ id: artId, revision: existing.latestRevision })
+  const ownerGrantId =
+    typeof latestRev?.payload?.commentGrantId === "string"
+      ? latestRev.payload.commentGrantId
+      : null
+  if (ownerGrantId !== grantId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `${label} "${artId}" was not created under comment grant "${grantId}" and cannot be overwritten or appended to.`,
+      {
+        details: {
+          reason: "GRANT_ARTIFACT_OVERWRITE_FORBIDDEN",
+          grantId,
+          artifactId: artId,
+        },
+      },
+    )
+  }
+}
+
+function loadRegularGridForCommentGrant(
+  store: WorkspaceStore,
+  grantScope: EffectiveEditGrantScope,
+): RegularGrid {
+  const { grant } = grantScope
+  const tryExtractGrid = (rev: RevisionRecord | null): RegularGrid | null => {
+    if (!rev) return null
+    const seg = SegmentationPayloadSchema.safeParse(rev.payload)
+    if (seg.success) return seg.data.regularGrid
+    const niftiSeg = NiftiSegmentationPayloadSchema.safeParse(rev.payload)
+    if (niftiSeg.success) {
+      const parsedGrid = RegularGridSchema.safeParse(niftiSeg.data.regularGrid)
+      if (parsedGrid.success) return parsedGrid.data
+    }
+    const ct = CtVolumePayloadSchema.safeParse(rev.payload)
+    if (ct.success) return ct.data.regularGrid
+    const niftiVol = NiftiVolumePayloadSchema.safeParse(rev.payload)
+    if (niftiVol.success) return niftiVol.data.regularGrid
+    const vol = VolumePayloadSchema.safeParse(rev.payload)
+    if (vol.success) return vol.data.grid
+    return null
+  }
+
+  if (grant.target) {
+    const grid = tryExtractGrid(store.getRevision(grant.target))
+    if (grid) return grid
+  }
+  const comment = store.getComment(grant.commentId)
+  if (comment) {
+    const grid = tryExtractGrid(store.getRevision(comment.volume))
+    if (grid) return grid
+  }
+  throw new CoreStoreError(
+    "CORRUPT_ASSET",
+    `Unable to resolve reference RegularGrid for comment grant "${grant.grantId}".`,
+    { details: { grantId: grant.grantId, commentId: grant.commentId } },
+  )
+}
+
+function isPointInsidePolygonInPlane(
+  pointLPS: Vec3,
+  polygon: CommentRoiPolygonConstraint,
+): boolean {
+  const n = polygon.normalLPS
+  const orig = polygon.planeOriginLPS
+  const rel: Vec3 = [
+    pointLPS[0] - orig[0],
+    pointLPS[1] - orig[1],
+    pointLPS[2] - orig[2],
+  ]
+  const ref: Vec3 = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]
+  // Build deterministic orthonormal 2D basis (u, v) in the polygon plane
+  const ux = n[1] * ref[2] - n[2] * ref[1]
+  const uy = n[2] * ref[0] - n[0] * ref[2]
+  const uz = n[0] * ref[1] - n[1] * ref[0]
+  const uNorm = Math.hypot(ux, uy, uz)
+  if (uNorm <= 1e-12) return false
+  const u: Vec3 = [ux / uNorm, uy / uNorm, uz / uNorm]
+  const v: Vec3 = [
+    n[1] * u[2] - n[2] * u[1],
+    n[2] * u[0] - n[0] * u[2],
+    n[0] * u[1] - n[1] * u[0],
+  ]
+
+  const px = rel[0] * u[0] + rel[1] * u[1] + rel[2] * u[2]
+  const py = rel[0] * v[0] + rel[1] * v[1] + rel[2] * v[2]
+
+  const verts = polygon.polygonLPS.map((pt): [number, number] => {
+    const dx = pt[0] - orig[0]
+    const dy = pt[1] - orig[1]
+    const dz = pt[2] - orig[2]
+    return [
+      dx * u[0] + dy * u[1] + dz * u[2],
+      dx * v[0] + dy * v[1] + dz * v[2],
+    ]
+  })
+
+  const edgeEps = 1e-4
+  let inside = false
+  for (let i = 0, j = verts.length - 1; i < verts.length; j = i++) {
+    const [xi, yi] = verts[i]!
+    const [xj, yj] = verts[j]!
+    const ex = xj - xi
+    const ey = yj - yi
+    const lenSq = ex * ex + ey * ey
+    if (lenSq > 0) {
+      const t = Math.max(0, Math.min(1, ((px - xi) * ex + (py - yi) * ey) / lenSq))
+      if (Math.hypot(px - (xi + t * ex), py - (yi + t * ey)) <= edgeEps) {
+        return true
+      }
+    }
+    const intersects =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi) + xi
+    if (intersects) inside = !inside
+  }
+  return inside
+}
+
+function assertPointWithinEditGrantRoi(params: {
+  readonly store: WorkspaceStore
+  readonly grantScope: EffectiveEditGrantScope
+  readonly pointLPS: Vec3
+  readonly frameId: string
+  readonly pointLabel: string
+}): void {
+  const { store, grantScope, pointLPS, frameId, pointLabel } = params
+  const grid = loadRegularGridForCommentGrant(store, grantScope)
+  if (frameId !== grid.spatial.frameId) {
+    throw new CoreStoreError(
+      "SPATIAL_MISMATCH",
+      `${pointLabel} frameId "${frameId}" does not match comment grant frameId "${grid.spatial.frameId}".`,
+      {
+        details: {
+          reason: "FRAME_ID_MISMATCH",
+          grantId: grantScope.grant.grantId,
+          frameId,
+          grantFrameId: grid.spatial.frameId,
+        },
+      },
+    )
+  }
+
+  const [x0, x1, y0, y1, z0, z1] = grantScope.effectiveRoiIjk
+  const q = worldLPSToVoxel(grid, pointLPS)
+  const eps = 1e-4
+  const inBox =
+    q[0] >= x0 - 0.5 - eps &&
+    q[0] <= x1 - 0.5 + eps &&
+    q[1] >= y0 - 0.5 - eps &&
+    q[1] <= y1 - 0.5 + eps &&
+    q[2] >= z0 - 0.5 - eps &&
+    q[2] <= z1 - 0.5 + eps
+
+  if (!inBox) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `${pointLabel} lies outside the authorized ROI for comment edit grant "${grantScope.grant.grantId}".`,
+      {
+        details: {
+          reason: "POINT_OUT_OF_ROI",
+          grantId: grantScope.grant.grantId,
+          pointLabel,
+          roiIjk: grantScope.effectiveRoiIjk,
+          roiBoundsLPS: grantScope.grant.roiBoundsLPS,
+        },
+      },
+    )
+  }
+
+  if (grantScope.effectiveRoiPolygon) {
+    const poly = grantScope.effectiveRoiPolygon
+    const sliceAxis = poly.plane === "axial" ? 2 : poly.plane === "coronal" ? 1 : 0
+    const sliceCoord = q[sliceAxis]
+    const inSliceRange =
+      sliceCoord >= poly.sliceRange[0] - 0.5 - eps &&
+      sliceCoord <= poly.sliceRange[1] - 0.5 + eps
+    if (!inSliceRange || !isPointInsidePolygonInPlane(pointLPS, poly)) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `${pointLabel} lies outside the authorized slice polygon ROI for comment edit grant "${grantScope.grant.grantId}".`,
+        {
+          details: {
+            reason: "POINT_OUT_OF_ROI",
+            grantId: grantScope.grant.grantId,
+            pointLabel,
+            roiIjk: grantScope.effectiveRoiIjk,
+          },
+        },
+      )
+    }
   }
 }
 
@@ -854,10 +1072,30 @@ export function registerBuiltinDistanceOperations(
         body.annotationArtifactId,
         "Annotation artifact",
       )
-      const segIds: (string | undefined)[] = [
-        typeof body.segmentId === "string" ? body.segmentId : undefined,
+      const segIds: string[] = [
+        ...(typeof body.segmentId === "string" && body.segmentId.trim().length > 0
+          ? [body.segmentId.trim()]
+          : []),
         ...extractSegmentIdsFromRevision(store, refRev),
       ]
+      const grant = assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "annotation.createPoint",
+        operationKind: "write",
+        targetSegmentIds: segIds.length > 0 ? segIds : undefined,
+      })
+      if (grant) {
+        assertGrantArtifactOverwriteAllowed(
+          store,
+          projectId,
+          grant.grantId,
+          body.annotationArtifactId,
+          "Annotation artifact",
+        )
+      }
       assertPrincipalSegmentsAllowed(principal, segIds)
     },
     async execute(input, ctx) {
@@ -952,6 +1190,30 @@ export function registerBuiltinDistanceOperations(
         )
       }
 
+      const grantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "annotation.createPoint",
+        targetSegmentIds: resolvedSegmentId ? [resolvedSegmentId] : undefined,
+      })
+      if (grantScope) {
+        assertGrantArtifactOverwriteAllowed(
+          ctx.store,
+          projectId,
+          grantScope.grant.grantId,
+          input.annotationArtifactId,
+          "Annotation artifact",
+        )
+        assertPointWithinEditGrantRoi({
+          store: ctx.store,
+          grantScope,
+          pointLPS: input.pointLPS,
+          frameId: resolvedFrameId,
+          pointLabel: "pointLPS",
+        })
+      }
+
       const createdAt = new Date().toISOString()
       const payload: PointLandmarkAnnotationPayload =
         PointLandmarkAnnotationPayloadSchema.parse({
@@ -972,6 +1234,7 @@ export function registerBuiltinDistanceOperations(
           localPoint: input.localPoint ?? null,
           localCoordinateSystem: input.localCoordinateSystem ?? null,
           appliedTransforms: input.appliedTransforms ?? null,
+          ...(grantScope ? { commentGrantId: grantScope.grant.grantId } : {}),
           createdAt,
         })
 
@@ -1124,6 +1387,24 @@ export function registerBuiltinDistanceOperations(
       for (const rev of checkedRevs) {
         segIds.push(...extractSegmentIdsFromRevision(store, rev))
       }
+      const grant = assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "spatial.distance",
+        operationKind: "write",
+        targetSegmentIds: segIds.length > 0 ? segIds : undefined,
+      })
+      if (grant) {
+        assertGrantArtifactOverwriteAllowed(
+          store,
+          projectId,
+          grant.grantId,
+          body.measurementArtifactId,
+          "Measurement artifact",
+        )
+      }
       assertPrincipalSegmentsAllowed(principal, segIds)
     },
     validateBeforeEnqueue: (input, ctx) => {
@@ -1142,6 +1423,39 @@ export function registerBuiltinDistanceOperations(
           input.pointB!,
           "B",
         )
+        const segIds = [ptA.segmentId, ptB.segmentId].filter(
+          (s): s is string => typeof s === "string" && s.length > 0,
+        )
+        const grantScope = resolveAndEnforceEditGrantScope({
+          store: ctx.store,
+          principal: ctx.principal,
+          projectId: ctx.projectId,
+          operationId: "spatial.distance",
+          targetSegmentIds: segIds.length > 0 ? segIds : undefined,
+        })
+        if (grantScope) {
+          assertGrantArtifactOverwriteAllowed(
+            ctx.store,
+            ctx.projectId,
+            grantScope.grant.grantId,
+            input.measurementArtifactId,
+            "Measurement artifact",
+          )
+          assertPointWithinEditGrantRoi({
+            store: ctx.store,
+            grantScope,
+            pointLPS: ptA.pointLPS,
+            frameId: ptA.frameId,
+            pointLabel: "pointA",
+          })
+          assertPointWithinEditGrantRoi({
+            store: ctx.store,
+            grantScope,
+            pointLPS: ptB.pointLPS,
+            frameId: ptB.frameId,
+            pointLabel: "pointB",
+          })
+        }
         if (ptA.frameId !== ptB.frameId) {
           throw new CoreStoreError(
             "SPATIAL_MISMATCH",
@@ -1173,6 +1487,22 @@ export function registerBuiltinDistanceOperations(
         mA.payload.segmentId,
         mB.payload.segmentId,
       ])
+      const surfGrantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId: ctx.projectId,
+        operationId: "spatial.distance",
+        targetSegmentIds: [mA.payload.segmentId, mB.payload.segmentId],
+      })
+      if (surfGrantScope) {
+        assertGrantArtifactOverwriteAllowed(
+          ctx.store,
+          ctx.projectId,
+          surfGrantScope.grant.grantId,
+          input.measurementArtifactId,
+          "Measurement artifact",
+        )
+      }
       if (!mA.payload.frameId.trim() || !mB.payload.frameId.trim()) {
         throw new CoreStoreError(
           "SPATIAL_MISMATCH",
@@ -1262,6 +1592,39 @@ export function registerBuiltinDistanceOperations(
           input.pointB!,
           "B",
         )
+        const ptSegIds = [ptA.segmentId, ptB.segmentId].filter(
+          (s): s is string => typeof s === "string" && s.length > 0,
+        )
+        const ptGrantScope = resolveAndEnforceEditGrantScope({
+          store: ctx.store,
+          principal: ctx.principal,
+          projectId,
+          operationId: "spatial.distance",
+          targetSegmentIds: ptSegIds.length > 0 ? ptSegIds : undefined,
+        })
+        if (ptGrantScope) {
+          assertGrantArtifactOverwriteAllowed(
+            ctx.store,
+            projectId,
+            ptGrantScope.grant.grantId,
+            input.measurementArtifactId,
+            "Measurement artifact",
+          )
+          assertPointWithinEditGrantRoi({
+            store: ctx.store,
+            grantScope: ptGrantScope,
+            pointLPS: ptA.pointLPS,
+            frameId: ptA.frameId,
+            pointLabel: "pointA",
+          })
+          assertPointWithinEditGrantRoi({
+            store: ctx.store,
+            grantScope: ptGrantScope,
+            pointLPS: ptB.pointLPS,
+            frameId: ptB.frameId,
+            pointLabel: "pointB",
+          })
+        }
         if (ptA.frameId !== ptB.frameId) {
           throw new CoreStoreError(
             "SPATIAL_MISMATCH",
@@ -1401,6 +1764,7 @@ export function registerBuiltinDistanceOperations(
             diagnosticsAtComputation: diagnostics,
             resultDigestSha256: computed.resultDigestSha256,
             jobId,
+            ...(ptGrantScope ? { commentGrantId: ptGrantScope.grant.grantId } : {}),
             computedAt: computed.computedAt,
           })
 
@@ -1501,6 +1865,22 @@ export function registerBuiltinDistanceOperations(
         mA.payload.segmentId,
         mB.payload.segmentId,
       ])
+      const surfGrantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "spatial.distance",
+        targetSegmentIds: [mA.payload.segmentId, mB.payload.segmentId],
+      })
+      if (surfGrantScope) {
+        assertGrantArtifactOverwriteAllowed(
+          ctx.store,
+          projectId,
+          surfGrantScope.grant.grantId,
+          input.measurementArtifactId,
+          "Measurement artifact",
+        )
+      }
 
       if (mA.payload.frameId !== mB.payload.frameId) {
         throw new CoreStoreError(
@@ -1731,6 +2111,7 @@ export function registerBuiltinDistanceOperations(
           diagnosticsAtComputation: diagnostics,
           resultDigestSha256: computed.resultDigestSha256,
           jobId,
+          ...(surfGrantScope ? { commentGrantId: surfGrantScope.grant.grantId } : {}),
           computedAt: computed.computedAt,
         })
 
@@ -1854,8 +2235,21 @@ export function registerBuiltinDistanceOperations(
         body.measurement,
         "Measurement",
       )
-      assertPrincipalSegmentsAllowed(
+      const grant = assertCommentGrantAuthorizedInAuthHook({
         principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "spatial.inspectDistance",
+        operationKind: "observe",
+      })
+      const effectivePrincipal = resolveEffectivePrincipalForGrant({
+        principal,
+        grant,
+        actionVerb: "inspect distance measurement",
+      })
+      assertPrincipalSegmentsAllowed(
+        effectivePrincipal,
         extractSegmentIdsFromRevision(store, rev),
       )
     },
@@ -1924,8 +2318,21 @@ export function registerBuiltinDistanceOperations(
         )
       }
       const payload = parsed.data
+      const inspectGrant = assertCommentGrantAuthorizedInAuthHook({
+        principal: ctx.principal,
+        workspaceId: ctx.workspaceId,
+        projectId,
+        resolveStore: () => ctx.store,
+        operationId: "spatial.inspectDistance",
+        operationKind: "observe",
+      })
+      const effectiveInspectPrincipal = resolveEffectivePrincipalForGrant({
+        principal: ctx.principal,
+        grant: inspectGrant,
+        actionVerb: "inspect distance measurement",
+      })
       assertPrincipalSegmentsAllowed(
-        ctx.principal,
+        effectiveInspectPrincipal,
         payload.sourceProvenance.map((sp) => sp.segmentId),
       )
 

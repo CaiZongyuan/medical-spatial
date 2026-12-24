@@ -1,6 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { builtinModules } from "node:module"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+
+const BARE_NODE_BUILTINS = new Set([
+  "sqlite",
+  ...builtinModules.map((mod) => mod.replace(/^node:/, "")),
+])
 
 const WORKSPACE_ROOT_DIRS = ["packages", "apps", "integrations"]
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".js", ".mjs"])
@@ -121,6 +127,19 @@ const FORBIDDEN_RULES = {
     /^better-sqlite3$/,
     /^node:/,
   ],
+  host: [
+    /^@medical-spatial\/(?!contracts(\/|$))/,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^node:sqlite$/,
+    /^sqlite$/,
+    /^better-sqlite3$/,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^react-dom(\/|$)/,
+  ],
   hostExample: [
     /^react(\/|$)/,
     /^react-dom(\/|$)/,
@@ -154,6 +173,7 @@ function getForbiddenPatterns(pkgName) {
   if (pkgName === "@medical-spatial/cli") return FORBIDDEN_RULES.cli
   if (pkgName === "@medical-spatial/agent-sdk") return FORBIDDEN_RULES.agentSdk
   if (pkgName === "@medical-spatial/agent-sdk-ui") return FORBIDDEN_RULES.agentSdkUi
+  if (pkgName === "@medical-spatial/host") return FORBIDDEN_RULES.host
   if (CORE_NODE_PACKAGES.has(pkgName)) return FORBIDDEN_RULES.coreNode
   if (pkgName === "@medical-spatial/host-example") return FORBIDDEN_RULES.hostExample
   if (pkgName === "@medical-spatial/studio") return FORBIDDEN_RULES.studio
@@ -254,6 +274,12 @@ export function checkWorkspaceDependencies(rootDir) {
     for (const file of files) {
       const text = readFileSync(file, "utf8")
       const relFile = relative(rootDir, file).replaceAll("\\", "/")
+      const relFromSrc = relative(srcDir, file).replaceAll("\\", "/")
+      const isHostBrowserEntry =
+        pkg.name === "@medical-spatial/host" && relFromSrc !== "runtime.ts"
+      const fileForbidden = isHostBrowserEntry
+        ? [...forbidden, /^node:/]
+        : forbidden
       for (const spec of extractImports(text)) {
         if (spec.startsWith(".")) {
           const target = resolve(dirname(file), spec)
@@ -265,11 +291,33 @@ export function checkWorkspaceDependencies(rootDir) {
               specifier: spec,
               reason: `Relative import "${spec}" escapes workspace package boundary`,
             })
+          } else if (isHostBrowserEntry) {
+            const relTargetFromSrc = relative(srcDir, target)
+              .replaceAll("\\", "/")
+              .replace(/\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/, "")
+            if (relTargetFromSrc === "runtime") {
+              violations.push({
+                package: pkg.name,
+                location: relFile,
+                specifier: spec,
+                reason: `Browser entry "${relFile}" in ${pkg.name} must not import Node runtime module "${spec}"`,
+              })
+            }
           }
           continue
         }
 
-        for (const pattern of forbidden) {
+        if (isHostBrowserEntry && BARE_NODE_BUILTINS.has(spec.split("/")[0])) {
+          violations.push({
+            package: pkg.name,
+            location: relFile,
+            specifier: spec,
+            reason: `Forbidden Node built-in import "${spec}" in browser entry ${relFile}`,
+          })
+          continue
+        }
+
+        for (const pattern of fileForbidden) {
           if (pattern.test(spec)) {
             violations.push({
               package: pkg.name,

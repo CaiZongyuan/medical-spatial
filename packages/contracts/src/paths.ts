@@ -1,16 +1,15 @@
-const WINDOWS_BACKSLASH_PATH_PATTERN = /(?:^|[\s"'`(=:])([A-Za-z]:\\[^\s"'`)]+)/
-const WINDOWS_FORWARDSLASH_PATH_PATTERN =
-  /(?:^|[\s"'`(=:])([A-Za-z]:\/[^\s"'`)]+)/
-const UNC_PATH_PATTERN = /\\\\[A-Za-z0-9._-]+\\[^\s"'`)]+/
-const POSIX_USER_PATH_PATTERN =
-  /\/(?:Users|home|root|var|tmp|opt|etc|usr|private\/var|Volumes|mnt)\/[^\s"'`)]+/
+const WINDOWS_PATH_PATTERN = /(?:^|[\s"'`(=:\[,])([A-Za-z]:[\\/][^\s"'`)\]]+)/
+const UNC_PATH_PATTERN = /\\\\[A-Za-z0-9._-]+\\[^\s"'`)\]]+/
+const FILE_URI_PATTERN = /\bfile:\/\/\/?[^\s"'`)\]]+/i
+const POSIX_LOCAL_PATH_PATTERN =
+  /(?:^|[\s"'`(=:\[,])\/(?:Users|home|root|var|tmp|opt|etc|usr|Volumes|mnt|srv|media|private\/var)\/[^\s"'`)\]]+/
 
 export function containsLocalFilesystemPath(text: string): boolean {
   return (
-    WINDOWS_BACKSLASH_PATH_PATTERN.test(text) ||
-    WINDOWS_FORWARDSLASH_PATH_PATTERN.test(text) ||
+    WINDOWS_PATH_PATTERN.test(text) ||
     UNC_PATH_PATTERN.test(text) ||
-    POSIX_USER_PATH_PATTERN.test(text)
+    FILE_URI_PATTERN.test(text) ||
+    POSIX_LOCAL_PATH_PATTERN.test(text)
   )
 }
 

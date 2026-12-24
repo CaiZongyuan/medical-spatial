@@ -1425,4 +1425,433 @@ describe("MS-37 End-to-End Comment Delivery Lifecycle — Concurrency, Reassignm
     },
     60_000,
   )
+
+
+  it(
+    "enforces comment-grant distance operation allowlist: ask allows inspectDistance only; edit allows createPoint, distance, inspectDistance and rejects review.approve",
+    async () => {
+      const wsDir = makeTempDir("ms37-dist-grant-ws-")
+      const dataDir = makeTempDir("ms37-dist-grant-data-")
+      const synth = synthesizeAnisotropicCase(dataDir)
+
+      const svc = await ensureWorkspaceService({
+        workspaceDir: wsDir,
+        workspaceId: "ws-dist-grant",
+        hostName: "ms37-dist-grant-host",
+        mode: "standalone",
+        port: 0,
+        persistentWorker: true,
+        allowedImportRoots: [dataDir],
+        initialCredentials: [
+          {
+            principal: {
+              actorId: "clinician-dist",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-dist-grant"],
+              allowedProjects: ["ws-dist-grant:*"],
+              permissions: FULL_PERMS,
+            },
+          },
+        ],
+      })
+      if (!svc.isOwner) throw new Error("Expected owned workspace service.")
+      runningServices.push(svc)
+
+      const clinicianSdk = createClient({
+        baseUrl: svc.baseUrl,
+        token: svc.issuedCredentials[0].token,
+        workspaceId: "ws-dist-grant",
+        projectId: "proj-dist",
+      })
+      await clinicianSdk.projects.create({
+        projectId: "proj-dist",
+        name: "Distance Grant Allowlist Study",
+        idempotencyKey: "k-proj-dist",
+      })
+      const clinicianProj = clinicianSdk.projects.open("proj-dist")
+
+      const volImported = await clinicianProj.nifti.importVolume({
+        source: { kind: "directory", path: dataDir, fileName: "ref_ct.nii.gz" },
+        volumeArtifactId: "vol-dist",
+        idempotencyKey: "k-imp-vol-dist",
+      })
+      const segImported = await clinicianProj.nifti.importMask({
+        referenceVolume: volImported.volume,
+        source: { kind: "directory", path: synth.masksDir },
+        segments: [
+          { segmentId: "seg-liver", label: "Liver", fileName: "liver.nii.gz" },
+          { segmentId: "seg-tumor", label: "Tumor_1", fileName: "tumor1.nii.gz" },
+        ],
+        segmentationArtifactId: "seg-dist",
+        idempotencyKey: "k-imp-seg-dist",
+      })
+      const grid = volImported.regularGrid
+      const frameId = grid.spatial.frameId
+
+      // Baseline distance measurement created by clinician for ask-grant inspection
+      const basePtA = await clinicianProj.annotations.createPoint({
+        label: "Base_A",
+        pointLPS: voxelToLps(grid, 10, 10, 3),
+        frameId,
+        referenceArtifact: volImported.volume,
+        idempotencyKey: "k-base-pt-a",
+      })
+      const basePtB = await clinicianProj.annotations.createPoint({
+        label: "Base_B",
+        pointLPS: voxelToLps(grid, 14, 10, 3),
+        frameId,
+        referenceArtifact: volImported.volume,
+        idempotencyKey: "k-base-pt-b",
+      })
+      const baseDistHandle = await clinicianProj.spatial.distance({
+        definition: "point-to-point",
+        pointA: { kind: "landmark", annotation: basePtA.annotation },
+        pointB: { kind: "landmark", annotation: basePtB.annotation },
+        idempotencyKey: "k-base-dist",
+      })
+      const baseDist = await baseDistHandle.waitForResult()
+      expect(baseDist.output.distanceMm).toBeCloseTo(5.0, 6)
+
+      // 1. Ask grant: allows spatial.inspectDistance; rejects annotation.createPoint and spatial.distance with 403
+      await clinicianProj.comments.create({
+        commentId: "cmt-ask-dist",
+        volume: volImported.volume,
+        target: segImported.segmentation,
+        segmentId: "seg-tumor",
+        frameId,
+        anchor: {
+          kind: "point",
+          pointLPS: voxelToLps(grid, 12, 12, 3),
+        },
+        message: "Inspect the baseline distance measurement without writing.",
+        idempotencyKey: "k-cmt-ask-dist",
+      })
+      const askSent = await clinicianProj.comments.send({
+        commentId: "cmt-ask-dist",
+        intent: "ask",
+        grantId: "cgrant-ask-dist",
+        deliveryId: "cdeliv-ask-dist",
+        idempotencyKey: "k-send-ask-dist",
+      })
+      expect(askSent.grant.allowedOperations).toContain("spatial.inspectDistance")
+      expect(askSent.grant.allowedOperations).not.toContain("annotation.createPoint")
+      expect(askSent.grant.allowedOperations).not.toContain("spatial.distance")
+
+      const askCred = svc.authManager.issueCredential({
+        principal: {
+          actorId: "agent-ask-dist",
+          actorType: "agent",
+          principalKind: "cli",
+          allowedWorkspaces: ["ws-dist-grant"],
+          allowedProjects: ["proj-dist"],
+          permissions: FULL_PERMS,
+          commentGrantId: "cgrant-ask-dist",
+        },
+      })
+      const askProj = createClient({
+        baseUrl: svc.baseUrl,
+        token: askCred.token,
+        workspaceId: "ws-dist-grant",
+        projectId: "proj-dist",
+      }).projects.open("proj-dist")
+
+      const askInspected = await askProj.spatial.inspectDistance(
+        baseDist.output.measurement,
+      )
+      expect(askInspected.distanceMm).toBeCloseTo(5.0, 6)
+
+      await expect(
+        askProj.annotations.createPoint({
+          label: "Ask_Forbidden",
+          pointLPS: voxelToLps(grid, 11, 11, 3),
+          frameId,
+          referenceArtifact: volImported.volume,
+          idempotencyKey: "k-ask-pt-forbid",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+      })
+
+      await expect(
+        askProj.spatial.distance({
+          definition: "point-to-point",
+          pointA: { kind: "landmark", annotation: basePtA.annotation },
+          pointB: { kind: "landmark", annotation: basePtB.annotation },
+          idempotencyKey: "k-ask-dist-forbid",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+      })
+
+      // 2. Edit grant: allows annotation.createPoint, spatial.distance, spatial.inspectDistance within ROI & allowedSegments;
+      //    rejects out-of-ROI points, unauthorized segments, pre-existing clinician overwrites, stale baseline, and review.approve
+      const liverPtA = await clinicianProj.annotations.createPoint({
+        label: "Liver_A",
+        pointLPS: voxelToLps(grid, 13, 13, 3),
+        frameId,
+        referenceArtifact: volImported.volume,
+        segmentId: "seg-liver",
+        idempotencyKey: "k-liver-pt-a",
+      })
+      const liverPtB = await clinicianProj.annotations.createPoint({
+        label: "Liver_B",
+        pointLPS: voxelToLps(grid, 15, 13, 3),
+        frameId,
+        referenceArtifact: volImported.volume,
+        segmentId: "seg-liver",
+        idempotencyKey: "k-liver-pt-b",
+      })
+      const liverDistRes = await (
+        await clinicianProj.spatial.distance({
+          definition: "point-to-point",
+          pointA: { kind: "landmark", annotation: liverPtA.annotation },
+          pointB: { kind: "landmark", annotation: liverPtB.annotation },
+          idempotencyKey: "k-liver-dist",
+        })
+      ).waitForResult()
+
+      await clinicianProj.comments.create({
+        commentId: "cmt-edit-dist",
+        volume: volImported.volume,
+        target: segImported.segmentation,
+        segmentId: "seg-tumor",
+        frameId,
+        anchor: {
+          kind: "point",
+          pointLPS: voxelToLps(grid, 14, 14, 3),
+        },
+        message: "Place distance landmarks and measure margin inside Tumor_1 ROI.",
+        idempotencyKey: "k-cmt-edit-dist",
+      })
+      const editSent = await clinicianProj.comments.send({
+        commentId: "cmt-edit-dist",
+        intent: "edit",
+        grantId: "cgrant-edit-dist",
+        deliveryId: "cdeliv-edit-dist",
+        allowedSegments: ["seg-tumor"],
+        roi: { roiIjk: [10, 18, 10, 18, 2, 5] },
+        idempotencyKey: "k-send-edit-dist",
+      })
+      expect(editSent.grant.allowedOperations).toContain("annotation.createPoint")
+      expect(editSent.grant.allowedOperations).toContain("spatial.distance")
+      expect(editSent.grant.allowedOperations).toContain("spatial.inspectDistance")
+      expect(editSent.grant.allowedOperations).not.toContain("review.approve")
+
+      const editCred = svc.authManager.issueCredential({
+        principal: {
+          actorId: "agent-edit-dist",
+          actorType: "agent",
+          principalKind: "cli",
+          allowedWorkspaces: ["ws-dist-grant"],
+          allowedProjects: ["proj-dist"],
+          permissions: FULL_PERMS,
+          commentGrantId: "cgrant-edit-dist",
+        },
+      })
+      const editProj = createClient({
+        baseUrl: svc.baseUrl,
+        token: editCred.token,
+        workspaceId: "ws-dist-grant",
+        projectId: "proj-dist",
+      }).projects.open("proj-dist")
+
+      // Positive: landmarks INSIDE ROI [10..18, 10..18, 2..5] on authorized segment seg-tumor
+      const editPtA = await editProj.annotations.createPoint({
+        label: "Edit_A",
+        pointLPS: voxelToLps(grid, 12, 12, 3),
+        frameId,
+        referenceArtifact: volImported.volume,
+        segmentId: "seg-tumor",
+        idempotencyKey: "k-edit-pt-a",
+      })
+      const editPtB = await editProj.annotations.createPoint({
+        label: "Edit_B",
+        pointLPS: voxelToLps(grid, 16, 12, 3),
+        frameId,
+        referenceArtifact: volImported.volume,
+        segmentId: "seg-tumor",
+        idempotencyKey: "k-edit-pt-b",
+      })
+      const editDistHandle = await editProj.spatial.distance({
+        definition: "point-to-point",
+        pointA: { kind: "landmark", annotation: editPtA.annotation },
+        pointB: { kind: "landmark", annotation: editPtB.annotation },
+        idempotencyKey: "k-edit-dist",
+      })
+      const editDist = await editDistHandle.waitForResult()
+      expect(editDist.output.distanceMm).toBeCloseTo(5.0, 6)
+
+      const editInspected = await editProj.spatial.inspectDistance(
+        editDist.output.measurement,
+      )
+      expect(editInspected.distanceMm).toBeCloseTo(5.0, 6)
+
+      // Counterexample (a): point OUTSIDE granted ROI rejected with 403 POINT_OUT_OF_ROI
+      await expect(
+        editProj.annotations.createPoint({
+          label: "Outside_ROI",
+          pointLPS: voxelToLps(grid, 2, 2, 0),
+          frameId,
+          referenceArtifact: volImported.volume,
+          segmentId: "seg-tumor",
+          idempotencyKey: "k-edit-pt-out-roi",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "POINT_OUT_OF_ROI" }),
+      })
+
+      await expect(
+        editProj.spatial.distance({
+          definition: "point-to-point",
+          pointA: { kind: "inline", pointLPS: voxelToLps(grid, 12, 12, 3), frameId },
+          pointB: { kind: "inline", pointLPS: voxelToLps(grid, 2, 2, 0), frameId },
+          idempotencyKey: "k-edit-dist-out-roi",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "POINT_OUT_OF_ROI" }),
+      })
+
+      // Counterexample (b): unauthorized segmentId ("seg-liver") rejected on createPoint AND inspectDistance
+      await expect(
+        editProj.annotations.createPoint({
+          label: "Unauthorized_Seg",
+          pointLPS: voxelToLps(grid, 13, 13, 3),
+          frameId,
+          referenceArtifact: volImported.volume,
+          segmentId: "seg-liver",
+          idempotencyKey: "k-edit-pt-bad-seg",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+      })
+
+      await expect(
+        editProj.spatial.inspectDistance(liverDistRes.output.measurement),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+      })
+
+      // Counterexample (c): overwriting/appending rev 2 onto pre-existing clinician annotation/measurement -> 403
+      await expect(
+        editProj.annotations.createPoint({
+          annotationArtifactId: basePtA.annotation.id,
+          label: "Hijack_Clinician_Landmark",
+          pointLPS: voxelToLps(grid, 12, 12, 3),
+          frameId,
+          referenceArtifact: volImported.volume,
+          segmentId: "seg-tumor",
+          idempotencyKey: "k-edit-pt-overwrite-clinician",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "GRANT_ARTIFACT_OVERWRITE_FORBIDDEN" }),
+      })
+
+      await expect(
+        editProj.spatial.distance({
+          measurementArtifactId: baseDist.output.measurement.id,
+          definition: "point-to-point",
+          pointA: { kind: "landmark", annotation: editPtA.annotation },
+          pointB: { kind: "landmark", annotation: editPtB.annotation },
+          idempotencyKey: "k-edit-dist-overwrite-clinician",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "GRANT_ARTIFACT_OVERWRITE_FORBIDDEN" }),
+      })
+
+      // Counterexample (d): review.approve forbidden under edit grant
+      await expect(
+        editProj.reviews.approve({
+          reviewId: "rev-nonexistent",
+          expectedCandidate: segImported.segmentation,
+          expectedBaseApproved: null,
+          expectedContentHash: "0".repeat(64),
+          validationId: "val-nonexistent",
+          reason: "Attempt unauthorized self-approval under edit grant",
+          idempotencyKey: "k-edit-approve-forbid",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+      })
+
+      // Counterexample (e): stale baseline after approvedHead advances -> 409 STALE_COMMENT_BASELINE
+      const asIsSubmitted = await clinicianProj.submitReviewAsIs(
+        {
+          candidate: segImported.segmentation,
+          reviewId: "rev-advance-head-dist",
+          note: "Approve baseline to advance approvedHead",
+        },
+        { idempotencyKey: "k-submit-asis-dist" },
+      )
+      const reviewerCred = svc.authManager.issueCredential({
+        principal: {
+          actorId: "reviewer-dist",
+          actorType: "human",
+          principalKind: "cli",
+          allowedWorkspaces: ["ws-dist-grant"],
+          allowedProjects: ["proj-dist"],
+          permissions: FULL_PERMS,
+        },
+      })
+      const reviewerProj = createClient({
+        baseUrl: svc.baseUrl,
+        token: reviewerCred.token,
+        workspaceId: "ws-dist-grant",
+        projectId: "proj-dist",
+      }).projects.open("proj-dist")
+      await reviewerProj.reviews.approve({
+        reviewId: asIsSubmitted.data.reviewId,
+        expectedCandidate: segImported.segmentation,
+        expectedBaseApproved: null,
+        expectedContentHash: asIsSubmitted.data.review.contentHash,
+        validationId: asIsSubmitted.data.validationId,
+        reason: "Advance approvedHead from null to seg-dist@1",
+        idempotencyKey: "k-approve-advance-dist",
+      })
+
+      await expect(
+        editProj.annotations.createPoint({
+          label: "Stale_Point",
+          pointLPS: voxelToLps(grid, 13, 13, 3),
+          frameId,
+          referenceArtifact: volImported.volume,
+          segmentId: "seg-tumor",
+          idempotencyKey: "k-edit-pt-stale",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 409,
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "STALE_COMMENT_BASELINE" }),
+      })
+
+      await expect(
+        editProj.spatial.distance({
+          definition: "point-to-point",
+          pointA: { kind: "landmark", annotation: editPtA.annotation },
+          pointB: { kind: "landmark", annotation: editPtB.annotation },
+          idempotencyKey: "k-edit-dist-stale",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 409,
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "STALE_COMMENT_BASELINE" }),
+      })
+    },
+    90_000,
+  )
 })

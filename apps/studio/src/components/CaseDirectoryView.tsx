@@ -89,8 +89,8 @@ interface ModelsResponseData {
     task: string
     device: string
     modelEndpoint: string
-    atlasDir: string
-    weightsDir: string
+    atlasDirConfigured?: boolean
+    weightsDirConfigured?: boolean
   }
   readonly runtime: {
     readonly torchInstalled: boolean

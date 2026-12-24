@@ -4,6 +4,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from "node:os"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import {
+  containsLocalFilesystemPath,
+  sanitizePublicMessage,
+} from "@medical-spatial/contracts"
 import { CoreStoreError } from "@medical-spatial/core"
 
 export interface CaseScriptParamOption {
@@ -118,6 +122,89 @@ export interface WorkbenchModelConfig {
   weightsDir: string
   modelPresets: Record<string, ModelPresetOverride>
   backendLabels: Record<string, string>
+}
+
+export interface PublicWorkbenchModelConfig {
+  readonly backend: string
+  readonly task: string
+  readonly device: string
+  readonly defaultModelId: string
+  readonly autoReconstruct3d: boolean
+  readonly modelEndpoint: string
+  readonly atlasDirConfigured: boolean
+  readonly weightsDirConfigured: boolean
+  readonly modelPresets: Record<string, ModelPresetOverride>
+  readonly backendLabels: Record<string, string>
+}
+
+const ALLOWED_DEVICE_IDS = new Set(["auto", "gpu", "cpu"])
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+function isValidPublicModelEndpoint(raw: string): boolean {
+  if (raw === "") return true
+  if (containsLocalFilesystemPath(raw)) return false
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+function redactLocalPath(value: string, fallback = ""): string {
+  return containsLocalFilesystemPath(value) ? fallback : value
+}
+
+function toPublicModelConfig(config: WorkbenchModelConfig): PublicWorkbenchModelConfig {
+  const backendLabels: Record<string, string> = {}
+  for (const [id, label] of Object.entries(config.backendLabels)) {
+    const clean = redactLocalPath(label)
+    if (clean) backendLabels[id] = clean
+  }
+
+  const modelPresets: Record<string, ModelPresetOverride> = {}
+  for (const [id, preset] of Object.entries(config.modelPresets)) {
+    const entry: ModelPresetOverride = {}
+    if (preset.displayName) {
+      const cleanName = redactLocalPath(preset.displayName)
+      if (cleanName) entry.displayName = cleanName
+    }
+    if (typeof preset.enabled === "boolean") {
+      entry.enabled = preset.enabled
+    }
+    if (preset.note) {
+      const cleanNote = redactLocalPath(preset.note)
+      if (cleanNote) entry.note = cleanNote
+    }
+    modelPresets[id] = entry
+  }
+
+  const safeBackend = INFERENCE_BACKEND_SPECS.some((b) => b.id === config.backend)
+    ? config.backend
+    : "totalsegmentator"
+  const safeDevice = ALLOWED_DEVICE_IDS.has(config.device) ? config.device : "auto"
+  const safeDefaultModelId = TOTALSEG_MODEL_SPECS.some((s) => s.id === config.defaultModelId)
+    ? config.defaultModelId
+    : "liver_vessels"
+  const safeTask = SAFE_TASK_ID_RE.test(config.task)
+    ? config.task
+    : "liver_and_lesions"
+  const safeEndpoint = isValidPublicModelEndpoint(config.modelEndpoint)
+    ? config.modelEndpoint
+    : ""
+
+  return {
+    backend: safeBackend,
+    task: safeTask,
+    device: safeDevice,
+    defaultModelId: safeDefaultModelId,
+    autoReconstruct3d: config.autoReconstruct3d,
+    modelEndpoint: safeEndpoint,
+    atlasDirConfigured: config.atlasDir.trim().length > 0,
+    weightsDirConfigured: config.weightsDir.trim().length > 0,
+    modelPresets,
+    backendLabels,
+  }
 }
 
 const TOTALSEG_MODEL_SPECS = [
@@ -806,20 +893,22 @@ export class CaseScriptRunner {
     return defaults
   }
 
-  private resolveModelSpec(modelIdOrAlias: string): {
+  private resolveModelSpec(
+    modelIdOrAlias: string,
+    publicCfg: PublicWorkbenchModelConfig = toPublicModelConfig(this.readModelConfig()),
+  ): {
     readonly spec: (typeof TOTALSEG_MODEL_SPECS)[number]
     readonly displayName: string
   } {
     const raw = modelIdOrAlias.trim()
-    const cfg = this.readModelConfig()
     const direct = TOTALSEG_MODEL_SPECS.find((s) => s.id === raw)
     if (direct) {
-      const displayName = cfg.modelPresets[direct.id]?.displayName || direct.label
+      const displayName = publicCfg.modelPresets[direct.id]?.displayName || direct.label
       return { spec: direct, displayName }
     }
     const lower = raw.toLowerCase()
     for (const s of TOTALSEG_MODEL_SPECS) {
-      const alias = cfg.modelPresets[s.id]?.displayName?.trim()
+      const alias = publicCfg.modelPresets[s.id]?.displayName?.trim()
       if (
         (alias && (alias.toLowerCase() === lower || alias.toLowerCase().includes(lower) || lower.includes(alias.toLowerCase()))) ||
         s.label.toLowerCase() === lower
@@ -827,12 +916,62 @@ export class CaseScriptRunner {
         return { spec: s, displayName: alias || s.label }
       }
     }
-    throw new CoreStoreError("INVALID_ARGUMENT", `Unknown modelId or alias "${modelIdOrAlias}".`)
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      sanitizePublicMessage(`Unknown modelId or alias "${raw}".`, "Unknown modelId or alias."),
+    )
   }
 
   saveModelConfig(patch: Record<string, unknown>) {
     const cfg = this.readModelConfig()
-    for (const key of ["backend", "task", "device", "defaultModelId", "modelEndpoint", "atlasDir", "weightsDir"] as const) {
+    if (typeof patch.backend === "string") {
+      const val = patch.backend.trim()
+      if (!INFERENCE_BACKEND_SPECS.some((b) => b.id === val)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Unsupported inference backend.", {
+          details: { field: "backend" },
+        })
+      }
+      cfg.backend = val
+    }
+    if (typeof patch.device === "string") {
+      const val = patch.device.trim()
+      if (!ALLOWED_DEVICE_IDS.has(val)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Unsupported compute device.", {
+          details: { field: "device" },
+        })
+      }
+      cfg.device = val
+    }
+    if (typeof patch.defaultModelId === "string") {
+      const val = patch.defaultModelId.trim()
+      if (!TOTALSEG_MODEL_SPECS.some((s) => s.id === val)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Unknown defaultModelId.", {
+          details: { field: "defaultModelId" },
+        })
+      }
+      cfg.defaultModelId = val
+    }
+    if (typeof patch.task === "string") {
+      const val = patch.task.trim()
+      if (!SAFE_TASK_ID_RE.test(val)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Invalid model task identifier.", {
+          details: { field: "task" },
+        })
+      }
+      cfg.task = val
+    }
+    if (typeof patch.modelEndpoint === "string") {
+      const val = patch.modelEndpoint.trim()
+      if (!isValidPublicModelEndpoint(val)) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "modelEndpoint must be empty or an http(s) URL without local filesystem paths.",
+          { details: { field: "modelEndpoint" } },
+        )
+      }
+      cfg.modelEndpoint = val
+    }
+    for (const key of ["atlasDir", "weightsDir"] as const) {
       if (typeof patch[key] === "string") {
         cfg[key] = (patch[key] as string).trim()
       }
@@ -845,7 +984,15 @@ export class CaseScriptRunner {
       for (const [bid, rawLabel] of Object.entries(patch.backendLabels as Record<string, unknown>)) {
         if (!INFERENCE_BACKEND_SPECS.some((b) => b.id === bid)) continue
         if (typeof rawLabel === "string" && rawLabel.trim()) {
-          nextLabels[bid] = rawLabel.trim().slice(0, 80)
+          const val = rawLabel.trim().slice(0, 80)
+          if (containsLocalFilesystemPath(val)) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "Backend label must not contain local filesystem paths.",
+              { details: { field: `backendLabels.${bid}` } },
+            )
+          }
+          nextLabels[bid] = val
         } else {
           delete nextLabels[bid]
         }
@@ -865,7 +1012,15 @@ export class CaseScriptRunner {
         const cur: ModelPresetOverride = { ...(nextPresets[mid] ?? {}) }
         if ("displayName" in p) {
           if (typeof p.displayName === "string" && p.displayName.trim()) {
-            cur.displayName = p.displayName.trim().slice(0, 80)
+            const val = p.displayName.trim().slice(0, 80)
+            if (containsLocalFilesystemPath(val)) {
+              throw new CoreStoreError(
+                "INVALID_ARGUMENT",
+                "Model displayName must not contain local filesystem paths.",
+                { details: { field: `modelPresets.${mid}.displayName` } },
+              )
+            }
+            cur.displayName = val
           } else {
             delete cur.displayName
           }
@@ -875,7 +1030,15 @@ export class CaseScriptRunner {
         }
         if ("note" in p) {
           if (typeof p.note === "string" && p.note.trim()) {
-            cur.note = p.note.trim().slice(0, 200)
+            const val = p.note.trim().slice(0, 200)
+            if (containsLocalFilesystemPath(val)) {
+              throw new CoreStoreError(
+                "INVALID_ARGUMENT",
+                "Model note must not contain local filesystem paths.",
+                { details: { field: `modelPresets.${mid}.note` } },
+              )
+            }
+            cur.note = val
           } else {
             delete cur.note
           }
@@ -906,11 +1069,13 @@ export class CaseScriptRunner {
       : undefined
     const torchInstalled = Boolean(sitePackages && existsSync(join(sitePackages, "torch")))
     const totalsegInstalled = Boolean(sitePackages && existsSync(join(sitePackages, "totalsegmentator")))
-    const gpuName = detectNvidiaGpuName()
+    const rawGpuName = detectNvidiaGpuName()
+    const gpuName = rawGpuName && !containsLocalFilesystemPath(rawGpuName) ? rawGpuName : null
     const cudaAvailable = Boolean(torchInstalled && gpuName)
+    const publicConfig = toPublicModelConfig(config)
 
     return {
-      config,
+      config: publicConfig,
       runtime: {
         torchInstalled,
         totalsegmentatorInstalled: totalsegInstalled,
@@ -920,12 +1085,12 @@ export class CaseScriptRunner {
       },
       backends: INFERENCE_BACKEND_SPECS.map((b) => ({
         id: b.id,
-        label: config.backendLabels[b.id] || b.defaultLabel,
+        label: publicConfig.backendLabels[b.id] || b.defaultLabel,
         defaultLabel: b.defaultLabel,
-        customLabel: config.backendLabels[b.id] ?? "",
+        customLabel: publicConfig.backendLabels[b.id] ?? "",
       })),
       models: TOTALSEG_MODEL_SPECS.map((spec) => {
-        const preset = config.modelPresets[spec.id]
+        const preset = publicConfig.modelPresets[spec.id]
         const displayName = preset?.displayName || spec.label
         return {
           id: spec.id,
@@ -938,7 +1103,7 @@ export class CaseScriptRunner {
           customAlias: preset?.displayName ?? "",
           customNote: preset?.note ?? "",
           enabled: preset?.enabled !== false,
-          isDefault: config.defaultModelId === spec.id,
+          isDefault: publicConfig.defaultModelId === spec.id,
           taskId: spec.taskId,
           outputs: [...spec.outputs],
           description: preset?.note || spec.description,
@@ -950,7 +1115,8 @@ export class CaseScriptRunner {
   }
 
   downloadModelWeights(modelId: string): CaseScriptJobRecord {
-    const { spec, displayName } = this.resolveModelSpec(modelId)
+    const publicCfg = toPublicModelConfig(this.readModelConfig())
+    const { spec, displayName } = this.resolveModelSpec(modelId, publicCfg)
     const entry = this.loadEntries().find((e) => existsSync(join(e.scriptsDir, "download_model_weights.py")))
     if (!entry) {
       throw new CoreStoreError("RESOURCE_NOT_FOUND", "Model weight download uv script is not configured.")
@@ -978,21 +1144,21 @@ export class CaseScriptRunner {
     },
     liveCore: LiveCoreBridgeConfig,
   ): CaseScriptJobRecord {
-    const cfg = this.readModelConfig()
-    const { spec, displayName } = this.resolveModelSpec(params.modelId)
-    const effectiveBackend = params.backend ?? cfg.backend
+    const publicCfg = toPublicModelConfig(this.readModelConfig())
+    const { spec, displayName } = this.resolveModelSpec(params.modelId, publicCfg)
+    const effectiveBackend = params.backend ?? publicCfg.backend
     const backend =
       effectiveBackend === "heuristic-smoke" || effectiveBackend === "http"
         ? effectiveBackend
         : "totalsegmentator"
-    const effectiveDevice = params.device ?? cfg.device
+    const effectiveDevice = params.device ?? publicCfg.device
     const device =
       effectiveDevice === "gpu" || effectiveDevice === "cpu" ? effectiveDevice : "auto"
     const revision =
       typeof params.volumeRevision === "number" && Number.isInteger(params.volumeRevision) && params.volumeRevision >= 1
         ? params.volumeRevision
         : 1
-    const autoReconstruct = params.autoReconstruct3d ?? cfg.autoReconstruct3d
+    const autoReconstruct = params.autoReconstruct3d ?? publicCfg.autoReconstruct3d
 
     const entry = this.loadEntries().find((e) => existsSync(join(e.scriptsDir, "run_study_segment.py")))
     if (!entry) {
@@ -1022,7 +1188,7 @@ export class CaseScriptRunner {
       this.workspaceDir,
     ]
     const backendSpec = INFERENCE_BACKEND_SPECS.find((b) => b.id === backend)
-    const backendLabel = cfg.backendLabels[backend] || backendSpec?.defaultLabel || backend
+    const backendLabel = publicCfg.backendLabels[backend] || backendSpec?.defaultLabel || backend
     const job = this.createJob(
       "case-script",
       params.projectId,
