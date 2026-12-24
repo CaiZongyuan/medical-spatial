@@ -1007,25 +1007,31 @@ export function runForwardMigrations(
     if (migration.requiresForeignKeysOff) {
       db.exec("PRAGMA foreign_keys = OFF;")
     }
-    db.exec("BEGIN IMMEDIATE;")
+    let committed = false
     try {
+      db.exec("BEGIN IMMEDIATE;")
       db.exec(migration.sql)
       db.prepare(
         "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
       ).run(migration.version, migration.name, appliedAt)
       db.exec(`PRAGMA user_version = ${migration.version};`)
-      db.exec("COMMIT;")
       if (migration.requiresForeignKeysOff) {
-        db.exec("PRAGMA foreign_keys = ON;")
         const fkViolations = db.prepare("PRAGMA foreign_key_check").all()
         if (fkViolations.length > 0) {
           throw new CoreStoreError(
             "INTERNAL_ERROR",
-            `Foreign key integrity check failed after migration v${migration.version}.`,
-            { details: { migrationVersion: migration.version, violationCount: fkViolations.length } },
+            `Foreign key integrity check failed before committing migration v${migration.version}.`,
+            {
+              details: {
+                migrationVersion: migration.version,
+                violationCount: fkViolations.length,
+              },
+            },
           )
         }
       }
+      db.exec("COMMIT;")
+      committed = true
       currentVersion = migration.version
       appliedNow.push({
         version: migration.version,
@@ -1033,16 +1039,11 @@ export function runForwardMigrations(
         appliedAt,
       })
     } catch (err) {
-      try {
-        db.exec("ROLLBACK;")
-      } catch {
-        // ignore rollback error after failed statement
-      }
-      if (migration.requiresForeignKeysOff) {
+      if (!committed) {
         try {
-          db.exec("PRAGMA foreign_keys = ON;")
+          db.exec("ROLLBACK;")
         } catch {
-          // ignore
+          // ignore rollback error after failed statement
         }
       }
       if (err instanceof CoreStoreError) {
@@ -1059,6 +1060,14 @@ export function runForwardMigrations(
           },
         },
       )
+    } finally {
+      if (migration.requiresForeignKeysOff) {
+        try {
+          db.exec("PRAGMA foreign_keys = ON;")
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 

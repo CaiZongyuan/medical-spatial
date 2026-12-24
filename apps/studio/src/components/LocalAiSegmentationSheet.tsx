@@ -31,6 +31,7 @@ import {
   type AiModelCatalogEntry,
   type AiProviderBackendId,
   type AiRunSegmentationOutput,
+  AiRunSegmentationOutputSchema,
   type AlgorithmPredictionStatus,
   type ArtifactRef,
 } from "@medical-spatial/contracts"
@@ -109,6 +110,48 @@ function isJobActiveStatus(status: LocalAiActiveJobSummary["status"]): boolean {
   )
 }
 
+const JOB_STATUS_RANK: Readonly<Record<LocalAiActiveJobSummary["status"], number>> = {
+  queued: 0,
+  running: 1,
+  validating: 2,
+  cancelling: 3,
+  succeeded: 4,
+  failed: 4,
+  cancelled: 4,
+}
+
+function mergeMonotonicJobStatus(
+  prev: LocalAiActiveJobSummary["status"],
+  incoming: LocalAiActiveJobSummary["status"] | undefined,
+): LocalAiActiveJobSummary["status"] {
+  if (!incoming) return prev
+  return JOB_STATUS_RANK[incoming] >= JOB_STATUS_RANK[prev] ? incoming : prev
+}
+
+function mapEventTypeToStatus(
+  eventType: string,
+): LocalAiActiveJobSummary["status"] | undefined {
+  switch (eventType) {
+    case "job.queued":
+      return "queued"
+    case "job.started":
+    case "job.progress":
+      return "running"
+    case "job.validating":
+      return "validating"
+    case "job.cancelling":
+      return "cancelling"
+    case "job.succeeded":
+      return "succeeded"
+    case "job.failed":
+      return "failed"
+    case "job.cancelled":
+      return "cancelled"
+    default:
+      return undefined
+  }
+}
+
 export function LocalAiSegmentationSheet({
   open,
   onClose,
@@ -163,6 +206,58 @@ export function LocalAiSegmentationSheet({
     }
   }, [open, initialModelId, recommended.modelId])
 
+  const onSegmentationCompletedRef = React.useRef(onSegmentationCompleted)
+  onSegmentationCompletedRef.current = onSegmentationCompleted
+
+  const reconnectActiveJob = React.useCallback(async () => {
+    if (!client) return
+    try {
+      const wsInspect = await client.workspaceInspect({
+        workspaceId,
+        includeJobs: true,
+      })
+      const runningAiJob = wsInspect.activeJobs.find(
+        (j) =>
+          (j.operationId === "ai.runSegmentation" &&
+            j.projectId === study.projectId) ||
+          j.operationId === "ai.prepareWeights",
+      )
+      if (runningAiJob) {
+        setActiveJob((prev) => {
+          if (prev && prev.jobId === runningAiJob.jobId) {
+            return {
+              ...prev,
+              status: mergeMonotonicJobStatus(prev.status, runningAiJob.status),
+              progress: Math.max(
+                prev.progress,
+                runningAiJob.progress?.percent ?? prev.progress,
+              ),
+              phase: runningAiJob.progress?.phase ?? prev.phase,
+              message: runningAiJob.progress?.message ?? prev.message,
+            }
+          }
+          return {
+            jobId: runningAiJob.jobId,
+            kind:
+              runningAiJob.operationId === "ai.prepareWeights"
+                ? "core-weights"
+                : "core-segmentation",
+            status: runningAiJob.status,
+            progress: runningAiJob.progress?.percent ?? 10,
+            phase: runningAiJob.progress?.phase ?? runningAiJob.status,
+            message:
+              runningAiJob.progress?.message ?? "已自动续接后台 AI 任务…",
+            logs: [],
+            error: runningAiJob.error?.message ?? null,
+            errorCode: runningAiJob.error?.code ?? null,
+          }
+        })
+      }
+    } catch {
+      // Non-fatal if workspaceInspect isn't available to a scoped principal
+    }
+  }, [client, workspaceId, study.projectId])
+
   const loadModelsAndReconnect = React.useCallback(async () => {
     if (!client) return
     setLoading(true)
@@ -197,37 +292,7 @@ export function LocalAiSegmentationSheet({
       }
 
       // Reconnect seamlessly to any in-flight Core AI job after browser refresh!
-      try {
-        const wsInspect = await client.workspaceInspect({
-          workspaceId,
-          includeJobs: true,
-        })
-        const runningAiJob = wsInspect.activeJobs.find(
-          (j) =>
-            (j.operationId === "ai.runSegmentation" &&
-              j.projectId === study.projectId) ||
-            j.operationId === "ai.prepareWeights",
-        )
-        if (runningAiJob) {
-          setActiveJob({
-            jobId: runningAiJob.jobId,
-            kind:
-              runningAiJob.operationId === "ai.prepareWeights"
-                ? "core-weights"
-                : "core-segmentation",
-            status: runningAiJob.status,
-            progress: runningAiJob.progress?.percent ?? 10,
-            phase: runningAiJob.progress?.phase ?? runningAiJob.status,
-            message:
-              runningAiJob.progress?.message ?? "已自动续接后台 AI 任务…",
-            logs: [],
-            error: runningAiJob.error?.message ?? null,
-            errorCode: runningAiJob.error?.code ?? null,
-          })
-        }
-      } catch {
-        // Non-fatal if workspaceInspect isn't available to a scoped principal
-      }
+      await reconnectActiveJob()
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "无法加载 Core AI 模型目录",
@@ -235,7 +300,22 @@ export function LocalAiSegmentationSheet({
     } finally {
       setLoading(false)
     }
-  }, [client, workspaceId, initialModelId, recommended.category, recommended.modelId, study.projectId])
+  }, [
+    client,
+    workspaceId,
+    initialModelId,
+    recommended.category,
+    recommended.modelId,
+    reconnectActiveJob,
+  ])
+
+  const loadModelsRef = React.useRef(loadModelsAndReconnect)
+  loadModelsRef.current = loadModelsAndReconnect
+
+  // Reconnect active Core AI job on study mount/refresh even when sheet is closed (restores topbar pill!)
+  React.useEffect(() => {
+    void reconnectActiveJob()
+  }, [reconnectActiveJob])
 
   React.useEffect(() => {
     if (open) {
@@ -247,50 +327,70 @@ export function LocalAiSegmentationSheet({
     onJobStateChange?.(activeJob)
   }, [activeJob, onJobStateChange])
 
-  // Subscribe to Core SSE `/v1/events` for live 5-stage progress (zero blind 850ms polling!)
+  // Subscribe to Core SSE `/v1/events` for live 5-stage progress (zero blind 850ms polling!).
+  // Keyed ONLY on jobId, active-boolean, kind, workspaceId, projectId — NEVER on activeJob.status!
+  const activeJobId = activeJob?.jobId ?? null
+  const activeJobKind = activeJob?.kind ?? null
+  const activeJobIsRunning = Boolean(
+    activeJob && isJobActiveStatus(activeJob.status),
+  )
+  const lastSeqRef = React.useRef<number>(0)
+
   React.useEffect(() => {
-    if (!client || !activeJob || !isJobActiveStatus(activeJob.status)) {
+    if (!client || !activeJobId || !activeJobKind || !activeJobIsRunning) {
       return
     }
-    const targetJobId = activeJob.jobId
-    const targetKind = activeJob.kind
+    const targetJobId = activeJobId
+    const targetKind = activeJobKind
     const ac = new AbortController()
     let finalized = false
+    lastSeqRef.current = 0
 
-    const reconcileFinalJob = async () => {
-      if (finalized || ac.signal.aborted) return
+    const applyTerminalOrLatestJob = async (): Promise<boolean> => {
+      if (finalized || ac.signal.aborted) return true
       try {
         const latest = await client.getJob(targetJobId, {
           workspaceId,
           signal: ac.signal,
         })
-        if (ac.signal.aborted) return
-        const parsedResult =
+        if (ac.signal.aborted) return true
+
+        let parsedResult: AiRunSegmentationOutput | null = null
+        if (
           latest.status === "succeeded" &&
           targetKind === "core-segmentation" &&
           latest.result
-            ? (latest.result as unknown as AiRunSegmentationOutput)
-            : null
+        ) {
+          const parsed = AiRunSegmentationOutputSchema.safeParse(latest.result)
+          if (parsed.success) {
+            parsedResult = parsed.data
+          } else {
+            setError("AI 分割返回结果格式校验失败，请检查 Core 任务记录。")
+          }
+        }
 
-        setActiveJob({
+        setActiveJob((prev) => ({
           jobId: latest.jobId,
           kind: targetKind,
-          status: latest.status,
+          status: mergeMonotonicJobStatus(
+            prev?.jobId === latest.jobId ? prev.status : "queued",
+            latest.status,
+          ),
           progress:
             latest.status === "succeeded"
               ? 100
-              : (latest.progress?.percent ?? activeJob.progress),
+              : (latest.progress?.percent ?? prev?.progress ?? 0),
           phase: latest.progress?.phase ?? latest.status,
           message:
             latest.progress?.message ??
             (latest.status === "succeeded"
               ? "AI 任务已完成"
               : latest.error?.message ?? latest.status),
-          logs: [],
+          logs: prev?.logs ?? [],
           error: latest.error?.message ?? null,
           errorCode: latest.error?.code ?? null,
           result: parsedResult,
-        })
+        }))
 
         if (
           latest.status === "succeeded" ||
@@ -300,7 +400,7 @@ export function LocalAiSegmentationSheet({
           finalized = true
           if (latest.status === "succeeded") {
             if (targetKind === "core-weights") {
-              await loadModelsAndReconnect()
+              await loadModelsRef.current()
             } else if (parsedResult) {
               const outcome: AiRunCompletedOutcome = {
                 segmentationRef: parsedResult.segmentation,
@@ -312,70 +412,88 @@ export function LocalAiSegmentationSheet({
                 emptySegmentCount: parsedResult.emptySegmentCount,
               }
               setCompletedOutcome(outcome)
-              await onSegmentationCompleted(outcome)
+              await onSegmentationCompletedRef.current(outcome)
             } else {
-              await onSegmentationCompleted()
+              await onSegmentationCompletedRef.current()
             }
           }
+          return true
         }
+        return false
       } catch {
-        // Ignore abort/transient errors cleanly
+        return false
       }
     }
 
     void (async () => {
-      try {
-        for await (const msg of client.subscribeEvents({
-          workspaceId,
-          projectId:
-            targetKind === "core-segmentation" ? study.projectId : undefined,
-          follow: true,
-          reconnect: false,
-          signal: ac.signal,
-        })) {
-          if (ac.signal.aborted || finalized) break
-          if (msg.kind !== "event") continue
-          const evt = msg.event
-          const evtJobId =
-            evt.jobId ??
-            (typeof evt.payload.jobId === "string" ? evt.payload.jobId : null)
-          if (evtJobId !== targetJobId) continue
-
-          const prog = evt.payload.progress as
-            | { percent?: number; phase?: string; message?: string }
-            | undefined
-          const statusFromPayload =
-            typeof evt.payload.status === "string"
-              ? (evt.payload.status as LocalAiActiveJobSummary["status"])
-              : undefined
-
-          if (
-            evt.eventType === "job.succeeded" ||
-            evt.eventType === "job.failed" ||
-            evt.eventType === "job.cancelled"
-          ) {
-            await reconcileFinalJob()
-            break
-          }
-
-          setActiveJob((prev) => {
-            if (!prev || prev.jobId !== targetJobId) return prev
-            return {
-              ...prev,
-              status: statusFromPayload ?? prev.status,
-              progress:
-                typeof prog?.percent === "number" ? prog.percent : prev.progress,
-              phase: prog?.phase ?? prev.phase,
-              message: prog?.message ?? prev.message,
+      let attempts = 0
+      const maxReconnectAttempts = 5
+      while (!finalized && !ac.signal.aborted && attempts <= maxReconnectAttempts) {
+        attempts += 1
+        try {
+          for await (const msg of client.subscribeEvents({
+            workspaceId,
+            projectId:
+              targetKind === "core-segmentation" ? study.projectId : undefined,
+            ...(lastSeqRef.current > 0 ? { afterSeq: lastSeqRef.current } : {}),
+            follow: true,
+            reconnect: false,
+            signal: ac.signal,
+          })) {
+            if (ac.signal.aborted || finalized) break
+            if (msg.kind !== "event") continue
+            const evt = msg.event
+            if (typeof evt.sequence === "number" && evt.sequence > lastSeqRef.current) {
+              lastSeqRef.current = evt.sequence
             }
-          })
+            const evtJobId =
+              evt.jobId ??
+              (typeof evt.payload.jobId === "string" ? evt.payload.jobId : null)
+            if (evtJobId !== targetJobId) continue
+
+            const prog = evt.payload.progress as
+              | { percent?: number; phase?: string; message?: string }
+              | undefined
+            const statusFromPayload =
+              (typeof evt.payload.status === "string"
+                ? (evt.payload.status as LocalAiActiveJobSummary["status"])
+                : undefined) ?? mapEventTypeToStatus(evt.eventType)
+
+            if (
+              evt.eventType === "job.succeeded" ||
+              evt.eventType === "job.failed" ||
+              evt.eventType === "job.cancelled"
+            ) {
+              await applyTerminalOrLatestJob()
+              break
+            }
+
+            setActiveJob((prev) => {
+              if (!prev || prev.jobId !== targetJobId) return prev
+              const nextStatus = mergeMonotonicJobStatus(
+                prev.status,
+                statusFromPayload,
+              )
+              return {
+                ...prev,
+                status: nextStatus,
+                progress:
+                  typeof prog?.percent === "number"
+                    ? Math.max(prev.progress, prog.percent)
+                    : prev.progress,
+                phase: prog?.phase ?? prev.phase,
+                message: prog?.message ?? prev.message,
+              }
+            })
+          }
+        } catch {
+          // Stream dropped or unavailable; reconcile authoritative Core job below
         }
-      } catch {
-        // SSE unavailable or closed; reconcile authoritative Core Job record cleanly
-      } finally {
-        if (!finalized && !ac.signal.aborted) {
-          await reconcileFinalJob()
-        }
+
+        if (finalized || ac.signal.aborted) break
+        const done = await applyTerminalOrLatestJob()
+        if (done || finalized || ac.signal.aborted) break
+        await new Promise((r) => window.setTimeout(r, Math.min(2000, 300 * attempts)))
       }
     })()
 
@@ -383,14 +501,12 @@ export function LocalAiSegmentationSheet({
       ac.abort()
     }
   }, [
-    activeJob?.jobId,
-    activeJob?.status,
-    activeJob?.kind,
+    activeJobId,
+    activeJobIsRunning,
+    activeJobKind,
     client,
     workspaceId,
     study.projectId,
-    loadModelsAndReconnect,
-    onSegmentationCompleted,
   ])
 
   React.useEffect(() => {

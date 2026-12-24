@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, relative, resolve } from "node:path"
 import {
   type AiModelConfig,
+  SafeIdSchema,
   containsLocalFilesystemPath,
   isValidPublicAiModelEndpoint,
   sanitizePublicMessage,
@@ -179,6 +180,7 @@ export class HttpInferenceAiProviderAdapter implements AiModelProviderAdapter {
       resp = await this.fetchImpl(targetUrl, {
         method: "POST",
         headers,
+        redirect: "error",
         signal: controller.signal,
         body: JSON.stringify({
           modelId: request.modelSpec.id,
@@ -186,6 +188,13 @@ export class HttpInferenceAiProviderAdapter implements AiModelProviderAdapter {
           dimensionsXYZ: request.regularGrid.dimensionsXYZ,
           voxelToWorld: request.regularGrid.voxelToWorld,
           dtype: request.volumeDtype,
+          ...(request.rescaleSlope !== undefined
+            ? { rescaleSlope: request.rescaleSlope }
+            : {}),
+          ...(request.rescaleIntercept !== undefined
+            ? { rescaleIntercept: request.rescaleIntercept }
+            : {}),
+          ...(request.sliceRescale ? { sliceRescale: request.sliceRescale } : {}),
           volumeBase64: rawVolumeBytes.toString("base64"),
         }),
       })
@@ -193,10 +202,35 @@ export class HttpInferenceAiProviderAdapter implements AiModelProviderAdapter {
       if (request.signal.aborted) {
         throw new CoreStoreError("CANCELLED", "Remote HTTP AI inference cancelled.")
       }
+      const errMsg = err instanceof Error ? err.message : ""
+      let combinedErrText = errMsg
+      let cursor: unknown = err instanceof Error ? (err as { cause?: unknown }).cause : undefined
+      for (let depth = 0; depth < 4 && cursor !== undefined && cursor !== null; depth += 1) {
+        if (cursor instanceof Error) {
+          combinedErrText += ` ${cursor.message}`
+          cursor = (cursor as { cause?: unknown }).cause
+        } else if (typeof cursor === "object" && "message" in cursor) {
+          combinedErrText += ` ${String((cursor as { message?: unknown }).message ?? "")}`
+          cursor = (cursor as { cause?: unknown }).cause
+        } else {
+          combinedErrText += ` ${String(cursor)}`
+          break
+        }
+      }
+      if (/redirect/i.test(combinedErrText)) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          "Remote HTTP AI inference redirects are forbidden to prevent secret or patient data exfiltration.",
+          {
+            retryable: false,
+            details: { reason: "HTTP_REDIRECT_FORBIDDEN" },
+          },
+        )
+      }
       throw new CoreStoreError(
         "SERVICE_UNREACHABLE",
         sanitizePublicMessage(
-          `Remote HTTP AI inference request failed: ${err instanceof Error ? err.message : "network error"}`,
+          `Remote HTTP AI inference request failed: ${errMsg || "network error"}`,
           "Remote HTTP AI inference request failed.",
         ),
         { retryable: true },
@@ -204,6 +238,17 @@ export class HttpInferenceAiProviderAdapter implements AiModelProviderAdapter {
     } finally {
       clearTimeout(timer)
       request.signal.removeEventListener("abort", onParentAbort)
+    }
+
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Remote HTTP inference endpoint attempted a forbidden redirect (HTTP ${resp.status}).`,
+        {
+          retryable: false,
+          details: { reason: "HTTP_REDIRECT_FORBIDDEN", httpStatus: resp.status },
+        },
+      )
     }
 
     if (resp.status === 507 || resp.status === 429) {
@@ -239,17 +284,35 @@ export class HttpInferenceAiProviderAdapter implements AiModelProviderAdapter {
       }>
     }
 
-    const outDir = join(request.stagingDir, "http-out")
+    const outDir = resolve(request.stagingDir, "http-out")
     mkdirSync(outDir, { recursive: true })
 
     const rawSegs = Array.isArray(body.segments) ? body.segments : []
     const segments: AiProviderPredictedMask[] = []
     for (let i = 0; i < rawSegs.length; i += 1) {
       const item = rawSegs[i]!
-      const segId =
-        typeof item.segmentId === "string" && item.segmentId.trim()
-          ? item.segmentId.trim()
-          : `http-seg-${i + 1}`
+      let segId = `http-seg-${i + 1}`
+      if (item.segmentId !== undefined && item.segmentId !== null) {
+        if (typeof item.segmentId !== "string") {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Remote HTTP inference returned a non-string segmentId.",
+            { details: { reason: "INVALID_REMOTE_SEGMENT_ID", index: i } },
+          )
+        }
+        const trimmedSegId = item.segmentId.trim()
+        if (trimmedSegId.length > 0) {
+          const parsedSegId = SafeIdSchema.safeParse(trimmedSegId)
+          if (!parsedSegId.success) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "Remote HTTP inference returned an unsafe segmentId (path separators and traversal sequences are forbidden).",
+              { details: { reason: "INVALID_REMOTE_SEGMENT_ID", index: i } },
+            )
+          }
+          segId = parsedSegId.data
+        }
+      }
       const segNum =
         typeof item.segmentNumber === "number" && item.segmentNumber >= 1
           ? Math.trunc(item.segmentNumber)
@@ -313,7 +376,15 @@ export class HttpInferenceAiProviderAdapter implements AiModelProviderAdapter {
       }
 
       const fileName = `http-mask-${segId}.u8.bin`
-      const maskFilePath = join(outDir, fileName)
+      const maskFilePath = resolve(outDir, fileName)
+      const rel = relative(outDir, maskFilePath)
+      if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\")) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Remote HTTP inference mask output path escaped staging directory.",
+          { details: { reason: "STAGING_PATH_ESCAPE" } },
+        )
+      }
       writeFileSync(maskFilePath, buf)
       segments.push({
         segmentId: segId,

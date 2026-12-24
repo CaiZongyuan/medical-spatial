@@ -251,6 +251,290 @@ class JobHandle:
         return job
 
 
+class AiPrepareWeightsJobHandle(JobHandle):
+    """Typed handle for an asynchronous `ai.prepareWeights` job."""
+
+    def result(
+        self,
+        *,
+        poll_interval_s: float = 0.05,
+        timeout_s: float = 600.0,
+        request_timeout_s: float | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        job = self.wait(
+            poll_interval_s=poll_interval_s,
+            timeout_s=timeout_s,
+            request_timeout_s=request_timeout_s,
+            on_progress=on_progress,
+            raise_on_failure=False,
+        )
+        if job.get("status") != "succeeded" or not isinstance(job.get("result"), Mapping):
+            raise _job_failure_to_error(job, fallback_operation_id="ai.prepareWeights")
+        return {
+            "jobId": job["jobId"],
+            "status": job["status"],
+            "replayed": self.replayed,
+            "job": dict(job),
+            "receipt": job.get("receipt"),
+            "output": dict(job["result"]),
+        }
+
+
+class AiRunSegmentationJobHandle(JobHandle):
+    """Typed handle for an asynchronous `ai.runSegmentation` job."""
+
+    def result(
+        self,
+        *,
+        poll_interval_s: float = 0.05,
+        timeout_s: float = 600.0,
+        request_timeout_s: float | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        job = self.wait(
+            poll_interval_s=poll_interval_s,
+            timeout_s=timeout_s,
+            request_timeout_s=request_timeout_s,
+            on_progress=on_progress,
+            raise_on_failure=False,
+        )
+        if job.get("status") != "succeeded" or not isinstance(job.get("result"), Mapping):
+            raise _job_failure_to_error(job, fallback_operation_id="ai.runSegmentation")
+        return {
+            "jobId": job["jobId"],
+            "status": job["status"],
+            "replayed": self.replayed,
+            "job": dict(job),
+            "receipt": job.get("receipt"),
+            "output": dict(job["result"]),
+        }
+
+
+class AiAPI:
+    """Core-governed specialized medical AI operations (`ai.*`)."""
+
+    def __init__(
+        self,
+        client: MedicalSpatialClient,
+        *,
+        workspace_id: str | None = None,
+        project_id: str | None = None,
+    ) -> None:
+        self._client = client
+        self._workspace_id = workspace_id
+        self._project_id = project_id
+
+    def list_models(
+        self,
+        *,
+        config_key: str = "default",
+        include_disabled: bool = True,
+        workspace_id: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        res = self._client.execute_operation(
+            "ai.listModels",
+            {
+                "configKey": config_key,
+                "includeDisabled": include_disabled,
+            },
+            workspace_id=workspace_id or self._workspace_id,
+            project_id=None,
+            timeout_s=timeout_s,
+        )
+        return self._client._require_sync_data(res, "ai.listModels")
+
+    def configure_models(
+        self,
+        *,
+        config_key: str = "default",
+        default_model_id: str | None = None,
+        backend: str | None = None,
+        device: str | None = None,
+        gpu_concurrency_limit: int | None = None,
+        auto_reconstruct_3d: bool | None = None,
+        model_endpoint: str | None = None,
+        model_presets: Mapping[str, Mapping[str, Any] | None] | None = None,
+        backend_labels: Mapping[str, str | None] | None = None,
+        idempotency_key: str | None = None,
+        workspace_id: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"configKey": config_key}
+        if default_model_id is not None:
+            payload["defaultModelId"] = default_model_id
+        if backend is not None:
+            payload["backend"] = backend
+        if device is not None:
+            payload["device"] = device
+        if gpu_concurrency_limit is not None:
+            payload["gpuConcurrencyLimit"] = int(gpu_concurrency_limit)
+        if auto_reconstruct_3d is not None:
+            payload["autoReconstruct3d"] = bool(auto_reconstruct_3d)
+        if model_endpoint is not None:
+            payload["modelEndpoint"] = model_endpoint
+        if model_presets is not None:
+            payload["modelPresets"] = {
+                str(k): (dict(v) if isinstance(v, Mapping) else None)
+                for k, v in model_presets.items()
+            }
+        if backend_labels is not None:
+            payload["backendLabels"] = {
+                str(k): (str(v) if v is not None else None)
+                for k, v in backend_labels.items()
+            }
+        idem = idempotency_key or f"py-ai-cfg-{uuid.uuid4().hex[:16]}"
+        res = self._client.execute_operation(
+            "ai.configureModels",
+            payload,
+            workspace_id=workspace_id or self._workspace_id,
+            project_id=None,
+            idempotency_key=idem,
+            timeout_s=timeout_s,
+        )
+        return {
+            "data": self._client._require_sync_data(res, "ai.configureModels"),
+            "receipt": res.get("receipt"),
+            "replayed": bool(res.get("replayed", False)),
+        }
+
+    def prepare_weights(
+        self,
+        model_id: str,
+        *,
+        verify_only: bool = False,
+        config_key: str = "default",
+        idempotency_key: str | None = None,
+        workspace_id: str | None = None,
+        timeout_s: float | None = None,
+    ) -> AiPrepareWeightsJobHandle:
+        resolved_ws = self._client._resolve_required_workspace_id(
+            workspace_id or self._workspace_id,
+            operation_id="ai.prepareWeights",
+        )
+        idem = idempotency_key or f"py-ai-prep-{uuid.uuid4().hex[:16]}"
+        res = self._client.execute_operation(
+            "ai.prepareWeights",
+            {
+                "modelId": model_id,
+                "verifyOnly": bool(verify_only),
+                "configKey": config_key,
+            },
+            workspace_id=resolved_ws,
+            project_id=None,
+            idempotency_key=idem,
+            timeout_s=timeout_s,
+        )
+        if not isinstance(res.get("jobId"), str):
+            raise MedicalSpatialError(
+                "Expected asynchronous job response from ai.prepareWeights.",
+                code="INTERNAL_ERROR",
+                http_status=200,
+                operation_id="ai.prepareWeights",
+            )
+        return AiPrepareWeightsJobHandle(
+            self._client,
+            job_id=str(res["jobId"]),
+            workspace_id=resolved_ws,
+            operation_id="ai.prepareWeights",
+            status=str(res.get("status", "queued")),
+            replayed=bool(res.get("replayed", False)),
+        )
+
+    def run_segmentation(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        *,
+        model_id: str | None = None,
+        backend: str | None = None,
+        device: str | None = None,
+        fallback_to_cpu: bool = True,
+        result_mode: str = "derived-segmentation-set",
+        auto_reconstruct_3d: bool | None = None,
+        name: str | None = None,
+        run_id: str | None = None,
+        draft_id: str | None = None,
+        expected_head: ArtifactRef | Mapping[str, Any] | str | None = None,
+        target_segment_id: str | None = None,
+        authorized_roi_ijk: Sequence[int] | None = None,
+        prompts: Sequence[Mapping[str, Any]] | None = None,
+        config_key: str = "default",
+        idempotency_key: str | None = None,
+        workspace_id: str | None = None,
+        project_id: str | None = None,
+        timeout_s: float | None = None,
+    ) -> AiRunSegmentationJobHandle:
+        resolved_ws = self._client._resolve_required_workspace_id(
+            workspace_id or self._workspace_id,
+            operation_id="ai.runSegmentation",
+        )
+        resolved_proj = self._client._resolve_project_id(
+            project_id if project_id is not None else (self._project_id if self._project_id is not None else _UNSET)
+        )
+        if not resolved_proj:
+            raise ValidationError(
+                "project_id is required for ai.runSegmentation.",
+                code="INVALID_ARGUMENT",
+                details={"field": "projectId"},
+                operation_id="ai.runSegmentation",
+            )
+        vol_ref = ArtifactRef.parse(volume).to_dict()
+        payload: dict[str, Any] = {
+            "volume": vol_ref,
+            "fallbackToCpu": bool(fallback_to_cpu),
+            "resultMode": result_mode,
+            "configKey": config_key,
+        }
+        if model_id is not None:
+            payload["modelId"] = model_id
+        if backend is not None:
+            payload["backend"] = backend
+        if device is not None:
+            payload["device"] = device
+        if auto_reconstruct_3d is not None:
+            payload["autoReconstruct3d"] = bool(auto_reconstruct_3d)
+        if name is not None:
+            payload["name"] = name
+        if run_id is not None:
+            payload["runId"] = run_id
+        if draft_id is not None:
+            payload["draftId"] = draft_id
+        if expected_head is not None:
+            payload["expectedHead"] = ArtifactRef.parse(expected_head).to_dict()
+        if target_segment_id is not None:
+            payload["targetSegmentId"] = target_segment_id
+        if authorized_roi_ijk is not None:
+            payload["authorizedRoiIjk"] = list(validate_roi_ijk(authorized_roi_ijk))
+        if prompts is not None:
+            payload["prompts"] = [dict(p) for p in prompts]
+
+        idem = idempotency_key or f"py-ai-run-{uuid.uuid4().hex[:16]}"
+        res = self._client.execute_operation(
+            "ai.runSegmentation",
+            payload,
+            workspace_id=resolved_ws,
+            project_id=resolved_proj,
+            idempotency_key=idem,
+            timeout_s=timeout_s,
+        )
+        if not isinstance(res.get("jobId"), str):
+            raise MedicalSpatialError(
+                "Expected asynchronous job response from ai.runSegmentation.",
+                code="INTERNAL_ERROR",
+                http_status=200,
+                operation_id="ai.runSegmentation",
+            )
+        return AiRunSegmentationJobHandle(
+            self._client,
+            job_id=str(res["jobId"]),
+            workspace_id=resolved_ws,
+            operation_id="ai.runSegmentation",
+            status=str(res.get("status", "queued")),
+            replayed=bool(res.get("replayed", False)),
+        )
+
+
 class VolumeJobHandle(JobHandle):
     """Typed handle for an asynchronous `spatial.volume` job."""
 
@@ -2458,6 +2742,7 @@ class ProjectClient:
         self.comments = CommentsAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.assets = AssetsAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.events = EventsAPI(client, workspace_id=workspace_id, project_id=project_id)
+        self.ai = AiAPI(client, workspace_id=workspace_id, project_id=project_id)
 
     def inspect(
         self,
@@ -2558,6 +2843,7 @@ class MedicalSpatialClient:
         self.comments = CommentsAPI(self)
         self.assets = AssetsAPI(self)
         self.events = EventsAPI(self)
+        self.ai = AiAPI(self)
 
     @classmethod
     def connect(

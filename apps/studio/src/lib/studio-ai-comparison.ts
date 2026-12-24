@@ -105,6 +105,7 @@ export interface SegmentationComparisonMetrics {
   readonly comparedRef: ArtifactRef
   readonly comparedLabel: string
   readonly unionDice: number | null
+  readonly sliceBothEmpty: boolean
   readonly primaryVolumeMl: number
   readonly comparedVolumeMl: number
   readonly volumeDeltaMl: number
@@ -195,6 +196,9 @@ export function computeSegmentationComparisonMetrics(params: {
   )
   const volumeDeltaMl =
     Math.round((comparedVolumeMl - primaryVolumeMl) * 1000) / 1000
+  const oneVolumeEmptyOnly =
+    (primaryVolumeMl > 0 && comparedVolumeMl === 0) ||
+    (primaryVolumeMl === 0 && comparedVolumeMl > 0)
 
   const pMask = params.primarySliceUnionMask
   const cMask = params.comparedSliceUnionMask
@@ -216,10 +220,12 @@ export function computeSegmentationComparisonMetrics(params: {
       if (c) cCount += 1
       if (p && c) inter += 1
     }
-    const unionDice =
-      pCount + cCount === 0
-        ? 1.0
-        : Math.round(((2 * inter) / (pCount + cCount)) * 10000) / 10000
+    const sliceBothEmpty = pCount === 0 && cCount === 0
+    const unionDice = sliceBothEmpty
+      ? oneVolumeEmptyOnly
+        ? 0.0
+        : null
+      : Math.round(((2 * inter) / (pCount + cCount)) * 10000) / 10000
     const missedConnectedComponents = countMissedConnectedComponents2D(
       pMask,
       cMask,
@@ -230,6 +236,7 @@ export function computeSegmentationComparisonMetrics(params: {
       comparedRef: params.comparedSeg.ref,
       comparedLabel: params.comparedSeg.name,
       unionDice,
+      sliceBothEmpty,
       primaryVolumeMl,
       comparedVolumeMl,
       volumeDeltaMl,
@@ -248,10 +255,8 @@ export function computeSegmentationComparisonMetrics(params: {
   return {
     comparedRef: params.comparedSeg.ref,
     comparedLabel: params.comparedSeg.name,
-    unionDice:
-      comparedNonEmpty === 0 && primaryNonEmpty > 0
-        ? 0
-        : null,
+    unionDice: oneVolumeEmptyOnly ? 0 : null,
+    sliceBothEmpty: false,
     primaryVolumeMl,
     comparedVolumeMl,
     volumeDeltaMl,

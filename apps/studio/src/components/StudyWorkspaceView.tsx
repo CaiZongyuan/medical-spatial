@@ -515,6 +515,8 @@ export function StudyWorkspaceView({
     React.useState<boolean>(false)
   const [comparisonPeekHidden, setComparisonPeekHidden] =
     React.useState<boolean>(false)
+  const [comparisonSideBySide, setComparisonSideBySide] =
+    React.useState<boolean>(false)
   const [segmentReviewTags, setSegmentReviewTags] = React.useState<
     Record<string, "confirmed" | "pending">
   >({})
@@ -2460,7 +2462,7 @@ export function StudyWorkspaceView({
     })
   }, [activeTool, activeContourPoints, study.regularGrid, activePlane, crosshairVoxel, handleCommitContour])
 
-  const handleCreateDraft = async () => {
+  const handleCreateDraft = async (overrideBaseRef?: ArtifactRef | null) => {
     if (isReadOnly) {
       setDraftError({
         code: "PERMISSION_DENIED",
@@ -2473,7 +2475,8 @@ export function StudyWorkspaceView({
       })
       return
     }
-    if (!activeSeg) return
+    const baseRef = overrideBaseRef ?? activeSeg?.ref ?? null
+    if (!baseRef) return
     const ownerProjectId = study.projectId
     const ownerVolumeId = study.volumeRef.id
     setIsCreatingDraft(true)
@@ -2481,8 +2484,8 @@ export function StudyWorkspaceView({
     try {
       const created = await onCreateDraft(
         study,
-        activeSeg.ref.id,
-        activeSeg.ref.revision,
+        baseRef.id,
+        baseRef.revision,
       )
       if (!mountedRef.current) return
       setResumedPinnedSegRef(null)
@@ -5274,33 +5277,74 @@ export function StudyWorkspaceView({
 
           {/* Right Calm Action Pills: Local AI Segmentation + Inspector + AI Agent (strict mutual exclusion!) */}
           <div className="flex shrink-0 items-center gap-1.5">
-            {!embedMode && hasUnifiedAgentSidebar ? (
-              <Button
-                type="button"
-                variant={!activeSeg ? "secondary" : "outline"}
-                size="xs"
-                data-testid="study-local-ai-seg-btn"
-                onClick={() => setLocalAiSegOpen(true)}
-                title="打开本地 AI 自动分割模型面板"
-                className={
-                  !activeSeg
-                    ? "h-7 border border-brand-clay/35 bg-selected-clay/70 px-2.5 text-warm-clay hover:bg-selected-clay"
-                    : "h-7 px-2.5"
-                }
-              >
+            {!embedMode ? (
+              <div className="inline-flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant={!activeSeg ? "secondary" : "outline"}
+                  size="xs"
+                  data-testid="study-local-ai-seg-btn"
+                  onClick={() => setLocalAiSegOpen(true)}
+                  title="打开本地 AI 自动分割模型面板"
+                  className={
+                    !activeSeg
+                      ? "h-7 border border-brand-clay/35 bg-selected-clay/70 px-2.5 text-warm-clay hover:bg-selected-clay"
+                      : "h-7 px-2.5"
+                  }
+                >
+                  {localAiSegJob &&
+                  (localAiSegJob.status === "queued" ||
+                    localAiSegJob.status === "running" ||
+                    localAiSegJob.status === "validating" ||
+                    localAiSegJob.status === "cancelling") ? (
+                    <>
+                      <RefreshCwIcon className="mr-1 size-3 animate-spin" aria-hidden="true" />
+                      <span>
+                        {localAiSegJob.status === "cancelling"
+                          ? "AI 取消中…"
+                          : `AI 分割 ${Math.round(localAiSegJob.progress)}%`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <SparklesIcon className="mr-1 size-3" aria-hidden="true" />
+                      <span>AI 分割</span>
+                    </>
+                  )}
+                </Button>
                 {localAiSegJob &&
-                (localAiSegJob.status === "queued" || localAiSegJob.status === "running") ? (
-                  <>
-                    <RefreshCwIcon className="mr-1 size-3 animate-spin" aria-hidden="true" />
-                    <span>AI 分割 {Math.round(localAiSegJob.progress)}%</span>
-                  </>
-                ) : (
-                  <>
-                    <SparklesIcon className="mr-1 size-3" aria-hidden="true" />
-                    <span>AI 分割</span>
-                  </>
-                )}
-              </Button>
+                (localAiSegJob.status === "queued" ||
+                  localAiSegJob.status === "running" ||
+                  localAiSegJob.status === "validating") ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-testid="study-local-ai-cancel-btn"
+                    onClick={() => {
+                      void client
+                        .cancelJob(localAiSegJob.jobId, { workspaceId })
+                        .then((cancelled) => {
+                          setLocalAiSegJob((prev) =>
+                            prev && prev.jobId === localAiSegJob.jobId
+                              ? {
+                                  ...prev,
+                                  status: cancelled.status,
+                                  phase: "cancelled",
+                                  message: "已请求终止 AI 推理进程树…",
+                                }
+                              : prev,
+                          )
+                        })
+                        .catch(() => {})
+                    }}
+                    title="终止后台 AI 推理进程树"
+                    className="h-7 border-destructive/40 px-2 text-destructive hover:bg-destructive/10"
+                  >
+                    取消
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
 
             {!embedMode && !hasUnifiedAgentSidebar ? (
@@ -5818,7 +5862,7 @@ export function StudyWorkspaceView({
                 disabled={isReadOnly || isCreatingDraft}
                 data-testid="ai-empty-create-draft-chip"
                 onClick={() => {
-                  void handleCreateDraft()
+                  void handleCreateDraft(lastAiRunOutcome.segmentationRef)
                 }}
               >
                 新建草稿
@@ -5831,6 +5875,69 @@ export function StudyWorkspaceView({
                 onClick={() => setEmptyPredictionBannerDismissed(true)}
               >
                 知道了
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Persistent Multi-Model Comparison Strip OUTSIDE canvas when comparison segs are pinned */}
+        {pinnedComparisonSegs.length > 0 && !commentReviewState.activeReviewDiff ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs"
+            data-testid="multi-model-comparison-strip"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-foreground">
+                多模型对比 ({pinnedComparisonSegs.length}/2)
+              </span>
+              {comparisonMetricsList.map((m) => (
+                <span
+                  key={m.comparedRef.id}
+                  data-testid={`comparison-strip-metric-${m.comparedRef.id}`}
+                  className="inline-flex items-center gap-1.5 rounded bg-background/80 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground"
+                >
+                  <strong className="font-sans font-medium text-foreground">
+                    {m.comparedLabel}
+                  </strong>
+                  <span>
+                    Dice{" "}
+                    {m.unionDice !== null
+                      ? m.unionDice.toFixed(3)
+                      : m.sliceBothEmpty
+                        ? "本层均无标注"
+                        : "—"}
+                  </span>
+                  <span>
+                    Δ{m.volumeDeltaMl >= 0 ? "+" : ""}
+                    {m.volumeDeltaMl.toFixed(2)} mL
+                  </span>
+                  <span>
+                    漏检 {m.missedConnectedComponents !== null ? m.missedConnectedComponents : "—"}
+                  </span>
+                </span>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant={comparisonSideBySide ? "default" : "outline"}
+                data-testid="comparison-side-by-side-toggle"
+                onClick={() => setComparisonSideBySide((v) => !v)}
+              >
+                <Columns2Icon className="mr-1 size-3" aria-hidden="true" />
+                {comparisonSideBySide ? "切换叠加视图" : "同步并排对比"}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setPinnedComparisonIds([])
+                  setComparisonSideBySide(false)
+                }}
+              >
+                退出对比
               </Button>
             </div>
           </div>
@@ -6200,6 +6307,94 @@ export function StudyWorkspaceView({
                   testIdOverride="review-sbs-candidate-viewport"
                   canvasTestIdOverride="review-sbs-candidate-canvas"
                   paneTitleBadge={`候选修订 Candidate · ${formatArtifactRef(commentReviewState.activeReviewDiff.item.review.candidate)}`}
+                  onActivatePlane={setActivePlane}
+                  onCrosshairChange={updateCrosshair}
+                  onSliceStep={stepPlaneSlice}
+                  onZoomChange={handleViewportZoomChange}
+                  onPanChange={handleViewportPanChange}
+                  onWindowLevelChange={handleViewportWindowLevelChange}
+                />
+              </div>
+            </div>
+          ) : comparisonSideBySide && pinnedComparisonSegs.length > 0 && activeSeg ? (
+            <div
+              className="grid min-h-[320px] flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-2"
+              data-testid="comparison-side-by-side-stage"
+              data-primary-seg={activeSeg.ref.id}
+              data-compared-seg={pinnedComparisonSegs[0]!.ref.id}
+              data-sync-slice={String(crosshairVoxel[2])}
+              data-sync-zoom={zoom.toFixed(2)}
+            >
+              <div className="flex min-h-[260px] flex-col gap-1">
+                <MedicalMprViewport
+                  store={volumeStore}
+                  plane={activePlane}
+                  isPrimary
+                  activeTool={activeTool}
+                  crosshairVoxel={crosshairVoxel}
+                  zoom={zoom}
+                  pan={pan}
+                  windowWidth={windowWidth}
+                  windowLevel={windowLevel}
+                  brushRadiusMm={brushRadiusMm}
+                  segmentationRef={displayedSegRef}
+                  selectedSegmentId={selectedSegmentId}
+                  segmentLayers={segmentLayers}
+                  showOverlay={showOverlay}
+                  overlayRenderMode={overlayRenderMode}
+                  canEdit={false}
+                  disableEditing
+                  unconfirmedPreviews={draftState.unconfirmedPreviews}
+                  pendingContour={draftState.pendingContour}
+                  activeContourPoints={EMPTY_VEC2_LIST}
+                  storeRevision={storeRevision}
+                  viewportRevision={viewportRevision}
+                  testIdOverride="comparison-sbs-primary-viewport"
+                  canvasTestIdOverride="comparison-sbs-primary-canvas"
+                  paneTitleBadge={`主层 · ${activeSeg.name}`}
+                  onActivatePlane={setActivePlane}
+                  onCrosshairChange={updateCrosshair}
+                  onSliceStep={stepPlaneSlice}
+                  onZoomChange={handleViewportZoomChange}
+                  onPanChange={handleViewportPanChange}
+                  onWindowLevelChange={handleViewportWindowLevelChange}
+                  onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
+                />
+              </div>
+              <div className="flex min-h-[260px] flex-col gap-1">
+                <MedicalMprViewport
+                  store={volumeStore}
+                  plane={activePlane}
+                  isPrimary={false}
+                  activeTool={activeTool}
+                  crosshairVoxel={crosshairVoxel}
+                  zoom={zoom}
+                  pan={pan}
+                  windowWidth={windowWidth}
+                  windowLevel={windowLevel}
+                  brushRadiusMm={brushRadiusMm}
+                  segmentationRef={pinnedComparisonSegs[0]!.ref}
+                  selectedSegmentId={pinnedComparisonSegs[0]!.segments[0]?.segmentId ?? null}
+                  segmentLayers={pinnedComparisonSegs[0]!.segments.map((s, idx) => ({
+                    segmentId: s.segmentId,
+                    segmentNumber: s.segmentNumber,
+                    label: s.label,
+                    visible: true,
+                    opacity: 0.72,
+                    colorRgb: getSegmentColorRgb(s.segmentNumber, idx),
+                  }))}
+                  showOverlay={showOverlay}
+                  overlayRenderMode={overlayRenderMode}
+                  canEdit={false}
+                  disableEditing
+                  unconfirmedPreviews={[]}
+                  pendingContour={null}
+                  activeContourPoints={EMPTY_VEC2_LIST}
+                  storeRevision={storeRevision}
+                  viewportRevision={viewportRevision}
+                  testIdOverride="comparison-sbs-compared-viewport"
+                  canvasTestIdOverride="comparison-sbs-compared-canvas"
+                  paneTitleBadge={`对比 · ${pinnedComparisonSegs[0]!.name}`}
                   onActivatePlane={setActivePlane}
                   onCrosshairChange={updateCrosshair}
                   onSliceStep={stepPlaneSlice}
@@ -6933,7 +7128,9 @@ export function StudyWorkspaceView({
                               Union Dice:{" "}
                               {m.unionDice !== null
                                 ? m.unionDice.toFixed(3)
-                                : "载入中"}
+                                : m.sliceBothEmpty
+                                  ? "本层均无标注"
+                                  : "载入中"}
                             </span>
                             <span data-testid={`comparison-vol-delta-${m.comparedRef.id}`}>
                               体积差: {m.volumeDeltaMl >= 0 ? "+" : ""}
@@ -7153,7 +7350,7 @@ export function StudyWorkspaceView({
                 当前检查仅含 CT 影像，尚未关联分割掩膜。可运行本地 AI 模型自动分割并重建 3D，或导入已有 DICOM-SEG / NIfTI。
               </p>
               <div className="flex flex-wrap items-center gap-1.5">
-                {!embedMode && hasUnifiedAgentSidebar ? (
+                {!embedMode ? (
                   <Button
                     type="button"
                     size="xs"

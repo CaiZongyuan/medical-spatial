@@ -237,13 +237,16 @@ function loadVolumeBinaryForAi(
   }
 }
 
-async function waitForSubJob(
-  store: WorkspaceStore,
-  registry: OperationRegistry,
-  jobId: string,
-  signal: AbortSignal,
-) {
-  const onAbort = () => {
+async function waitForSubJob(params: {
+  readonly store: WorkspaceStore
+  readonly registry: OperationRegistry
+  readonly workspaceId: string
+  readonly principal: AuthPrincipal
+  readonly jobId: string
+  readonly signal: AbortSignal
+}) {
+  const { store, registry, workspaceId, principal, jobId, signal } = params
+  const requestCancel = () => {
     try {
       const latest = store.getJob(jobId)
       if (
@@ -252,20 +255,27 @@ async function waitForSubJob(
           latest.status === "running" ||
           latest.status === "validating")
       ) {
-        store.requestJobCancellation(jobId, latest.actorId)
+        registry.cancelJob({ principal, jobId, workspaceId })
       }
     } catch {
-      // ignore
+      // ignore if already terminal or closed
     }
   }
-  signal.addEventListener("abort", onAbort, { once: true })
+
+  if (signal.aborted) {
+    requestCancel()
+    await registry.waitForJob(jobId)
+    throw new CoreStoreError("CANCELLED", `Sub-job "${jobId}" was cancelled.`)
+  }
+
+  signal.addEventListener("abort", requestCancel, { once: true })
   try {
     await registry.waitForJob(jobId)
     const finalJob = store.getJob(jobId)
     if (!finalJob) {
       throw new CoreStoreError("INTERNAL_ERROR", `Sub-job "${jobId}" vanished.`)
     }
-    if (finalJob.status === "cancelled") {
+    if (finalJob.status === "cancelled" || signal.aborted) {
       throw new CoreStoreError("CANCELLED", `Sub-job "${jobId}" was cancelled.`)
     }
     if (finalJob.status === "failed") {
@@ -281,7 +291,7 @@ async function waitForSubJob(
     }
     return finalJob
   } finally {
-    signal.removeEventListener("abort", onAbort)
+    signal.removeEventListener("abort", requestCancel)
   }
 }
 
@@ -350,6 +360,7 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
     readonly includeDisabled: boolean
   }): Promise<AiPlatformInspectResult> {
     const { config, includeDisabled } = params
+    this.gpuMutex.setLimit(config.gpuConcurrencyLimit)
     const availList = await Promise.all(
       this.providerRegistry
         .listAll()
@@ -599,15 +610,14 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
         }
       }
 
-      const fullGridVoxelCount =
-        loadedVol.regularGrid.dimensionsXYZ[0] *
-        loadedVol.regularGrid.dimensionsXYZ[1] *
-        loadedVol.regularGrid.dimensionsXYZ[2]
-
-      const readSegmentBytesOrZeros = (seg: (typeof providerResult.segments)[number]) =>
-        !seg.empty && seg.maskFilePath
-          ? new Uint8Array(readFileSync(seg.maskFilePath))
-          : new Uint8Array(fullGridVoxelCount)
+      const readSegmentBytesOrZeros = (seg: (typeof providerResult.segments)[number]) => {
+        if (!seg.empty && seg.maskFilePath) {
+          return new Uint8Array(readFileSync(seg.maskFilePath))
+        }
+        const [sx, sy, sz] = seg.dimensionsXYZ
+        const segVoxelCount = Math.max(0, sx * sy * sz)
+        return new Uint8Array(segVoxelCount)
+      }
 
       const baseIdempotency = `ai-submit-${request.jobId ?? `${this.nowMs()}`}`
       const candidateName = input.name?.trim() || `AI · ${displayName}`
@@ -746,12 +756,14 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
         )
       }
 
-      const submitJob = await waitForSubJob(
+      const submitJob = await waitForSubJob({
         store,
         registry,
-        submitExec.job.jobId,
+        workspaceId,
+        principal: issued.principal,
+        jobId: submitExec.job.jobId,
         signal,
-      )
+      })
       const submitOut = AlgorithmSubmitResultOutputSchema.parse(submitJob.result)
       const segRef = submitOut.segmentation!
       const measuredSummaries: CoreMeasuredSegmentSummary[] =
@@ -789,12 +801,14 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
               },
             })
             if (reconExec.kind === "job") {
-              const reconJob = await waitForSubJob(
+              const reconJob = await waitForSubJob({
                 store,
                 registry,
-                reconExec.job.jobId,
+                workspaceId,
+                principal: issued.principal,
+                jobId: reconExec.job.jobId,
                 signal,
-              )
+              })
               const reconOut = SpatialReconstructOutputSchema.parse(
                 reconJob.result,
               )

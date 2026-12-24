@@ -1,15 +1,19 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readdirSync,
-  readFileSync,
+  readSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs"
-import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { homedir, tmpdir } from "node:os"
+import { dirname, extname, join, relative, resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import {
@@ -44,6 +48,7 @@ export interface GpuHardwareSnapshot {
 
 export interface UvPythonAiProviderOptions {
   readonly repoRoot?: string
+  readonly adapterDirOverride?: string
   readonly weightsRootDir?: string
   readonly probeGpu?: () => GpuHardwareSnapshot
   /**
@@ -127,56 +132,98 @@ function resolveTotalSegPythonExecutable(repoRoot: string): {
   return { ...fallback, sitePackages: sp ?? null }
 }
 
-function hasWeightMarkerInDir(dirPath: string): boolean {
-  if (!existsSync(dirPath)) return false
-  try {
-    for (const ent of readdirSync(dirPath, { withFileTypes: true })) {
-      if (ent.isFile() && ent.name.endsWith(".pth")) return true
-      if (ent.isDirectory()) {
-        if (ent.name === "fold_0") return true
-        if (hasWeightMarkerInDir(join(dirPath, ent.name))) return true
-      }
-    }
-  } catch {
-    return false
-  }
-  return false
-}
+const WEIGHT_CHECKPOINT_EXTS = new Set([".pth", ".pt", ".onnx"])
+const WEIGHT_HASHED_EXTS = new Set([".pth", ".pt", ".onnx", ".json"])
+const STREAM_HASH_CHUNK_BYTES = 1024 * 1024
 
-function computeDatasetWeightsSha256(dirPath: string): string | null {
-  if (!hasWeightMarkerInDir(dirPath)) return null
-  const files: string[] = []
+function collectDatasetWeightFiles(dirPath: string): {
+  readonly files: Array<{ readonly fullPath: string; readonly relPosix: string; readonly size: number; readonly ext: string }>
+  readonly hasNonEmptyCheckpoint: boolean
+} {
+  if (!existsSync(dirPath)) {
+    return { files: [], hasNonEmptyCheckpoint: false }
+  }
+  const files: Array<{
+    readonly fullPath: string
+    readonly relPosix: string
+    readonly size: number
+    readonly ext: string
+  }> = []
+  let hasNonEmptyCheckpoint = false
+
   const walk = (cur: string) => {
     for (const ent of readdirSync(cur, { withFileTypes: true })) {
-      const full = join(cur, ent.name)
+      const fullPath = join(cur, ent.name)
       if (ent.isDirectory()) {
-        walk(full)
-      } else if (
-        ent.isFile() &&
-        (ent.name.endsWith(".pth") ||
-          ent.name.endsWith(".pt") ||
-          ent.name.endsWith(".onnx") ||
-          ent.name.endsWith(".json"))
-      ) {
-        files.push(full)
+        walk(fullPath)
+      } else if (ent.isFile()) {
+        const ext = extname(ent.name).toLowerCase()
+        if (!WEIGHT_HASHED_EXTS.has(ext)) continue
+        const st = statSync(fullPath)
+        const relPosix = relative(dirPath, fullPath).replaceAll("\\", "/")
+        if (WEIGHT_CHECKPOINT_EXTS.has(ext) && st.size > 0) {
+          hasNonEmptyCheckpoint = true
+        }
+        files.push({ fullPath, relPosix, size: st.size, ext })
       }
     }
   }
+
   try {
     walk(dirPath)
-    files.sort()
+  } catch {
+    return { files: [], hasNonEmptyCheckpoint: false }
+  }
+  files.sort((a, b) => (a.relPosix < b.relPosix ? -1 : a.relPosix > b.relPosix ? 1 : 0))
+  return { files, hasNonEmptyCheckpoint }
+}
+
+function hasWeightMarkerInDir(dirPath: string): boolean {
+  return collectDatasetWeightFiles(dirPath).hasNonEmptyCheckpoint
+}
+
+/**
+ * Computes canonical SHA-256 over all dataset weight/config files (streaming in 1 MiB chunks
+ * regardless of file size) matching `engine/ai-adapters/prepare_weights_adapter.py` byte-for-byte.
+ */
+function computeDatasetWeightsSha256(dirPath: string): string | null {
+  const { files, hasNonEmptyCheckpoint } = collectDatasetWeightFiles(dirPath)
+  if (!hasNonEmptyCheckpoint) return null
+  try {
     const hasher = createHash("sha256")
+    const buf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES)
     for (const f of files) {
-      const st = statSync(f)
-      hasher.update(`${f.slice(dirPath.length).replaceAll("\\", "/")}\0${st.size}\0`)
-      if (st.size <= 32 * 1024 * 1024) {
-        hasher.update(readFileSync(f))
+      hasher.update(`${f.relPosix}\0${f.size}\0`, "utf8")
+      const fd = openSync(f.fullPath, "r")
+      try {
+        let bytesRead = 0
+        while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
+          hasher.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead))
+        }
+      } finally {
+        closeSync(fd)
       }
     }
     return hasher.digest("hex")
   } catch {
     return null
   }
+}
+
+function computeCompositeWeightsSha256(
+  datasets: readonly AiDatasetWeightCheck[],
+): string | null {
+  if (datasets.length === 0 || !datasets.every((d) => d.ready && d.sha256)) {
+    return null
+  }
+  const canonical = JSON.stringify(
+    [...datasets]
+      .sort((a, b) =>
+        a.datasetId < b.datasetId ? -1 : a.datasetId > b.datasetId ? 1 : 0,
+      )
+      .map((d) => ({ datasetId: d.datasetId, sha256: d.sha256 })),
+  )
+  return createHash("sha256").update(canonical, "utf8").digest("hex")
 }
 
 let cachedGpuSnapshot: { checkedAtMs: number; data: GpuHardwareSnapshot } | null =
@@ -244,6 +291,7 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
   readonly supportedBackends = ["totalsegmentator", "heuristic-smoke"] as const
 
   private readonly repoRoot: string
+  private readonly adapterDirOverride?: string
   private readonly weightsRootOverride?: string
   private readonly probeGpu: () => GpuHardwareSnapshot
   private readonly runAdapterOverride?: UvPythonAiProviderOptions["runAdapterOverride"]
@@ -251,11 +299,18 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
   private readonly activeChildren = new Set<ChildProcess>()
   private readonly weightPrepMutex = new Map<
     string,
-    Promise<AiProviderPrepareWeightsResult>
+    {
+      readonly controller: AbortController
+      waiterCount: number
+      readonly promise: Promise<AiProviderPrepareWeightsResult>
+    }
   >()
 
   constructor(options: UvPythonAiProviderOptions = {}) {
     this.repoRoot = resolve(options.repoRoot ?? findRepoRoot())
+    this.adapterDirOverride = options.adapterDirOverride
+      ? resolve(options.adapterDirOverride)
+      : undefined
     this.weightsRootOverride = options.weightsRootDir
       ? resolve(options.weightsRootDir)
       : undefined
@@ -333,24 +388,75 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
   async prepareWeights(
     request: AiProviderPrepareWeightsRequest,
   ): Promise<AiProviderPrepareWeightsResult> {
+    if (request.signal.aborted) {
+      throw new CoreStoreError("CANCELLED", "Weight preparation cancelled before launch.")
+    }
+
     const key = `${request.modelSpec.id}:${request.verifyOnly ? "verify" : "download"}`
-    const existing = this.weightPrepMutex.get(key)
-    if (existing) {
+    let entry = this.weightPrepMutex.get(key)
+    if (entry) {
       request.reportProgress({
         percent: 15,
         phase: "weights",
         message: `Waiting for in-flight weight preparation for ${request.modelSpec.id}.`,
       })
-      return existing
+    } else {
+      const sharedController = new AbortController()
+      const sharedRequest: AiProviderPrepareWeightsRequest = {
+        ...request,
+        signal: sharedController.signal,
+      }
+      const created = {
+        controller: sharedController,
+        waiterCount: 0,
+        promise: Promise.resolve() as unknown as Promise<AiProviderPrepareWeightsResult>,
+      }
+      created.promise = this.executePrepareWeights(sharedRequest).finally(() => {
+        if (this.weightPrepMutex.get(key) === created) {
+          this.weightPrepMutex.delete(key)
+        }
+      })
+      entry = created
+      this.weightPrepMutex.set(key, entry)
     }
 
-    const work = this.executePrepareWeights(request).finally(() => {
-      if (this.weightPrepMutex.get(key) === work) {
-        this.weightPrepMutex.delete(key)
+    const activeEntry = entry
+    activeEntry.waiterCount += 1
+
+    return await new Promise<AiProviderPrepareWeightsResult>((resolveWait, rejectWait) => {
+      let settled = false
+      const releaseWaiter = (didAbort: boolean) => {
+        if (settled) return
+        settled = true
+        request.signal.removeEventListener("abort", onCallerAbort)
+        activeEntry.waiterCount = Math.max(0, activeEntry.waiterCount - 1)
+        if (didAbort && activeEntry.waiterCount === 0) {
+          activeEntry.controller.abort()
+        }
       }
+      const onCallerAbort = () => {
+        releaseWaiter(true)
+        rejectWait(
+          new CoreStoreError(
+            "CANCELLED",
+            "Weight preparation cancelled for this caller.",
+            { retryable: false },
+          ),
+        )
+      }
+      request.signal.addEventListener("abort", onCallerAbort, { once: true })
+
+      activeEntry.promise.then(
+        (res) => {
+          releaseWaiter(false)
+          resolveWait(res)
+        },
+        (err) => {
+          releaseWaiter(false)
+          rejectWait(err)
+        },
+      )
     })
-    this.weightPrepMutex.set(key, work)
-    return work
   }
 
   private async executePrepareWeights(
@@ -372,15 +478,7 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
       })
       const datasets = this.checkDatasets(request.modelSpec.requiredDatasets, true)
       const ready = datasets.length > 0 && datasets.every((d) => d.ready)
-      const weightsSha256 = ready
-        ? createHash("sha256")
-            .update(
-              JSON.stringify(
-                datasets.map((d) => ({ id: d.datasetId, sha: d.sha256 })),
-              ),
-            )
-            .digest("hex")
-        : null
+      const weightsSha256 = ready ? computeCompositeWeightsSha256(datasets) : null
       request.reportProgress({
         percent: 100,
         phase: "verified",
@@ -397,9 +495,7 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
     }
 
     const adapterScript = resolve(
-      this.repoRoot,
-      "engine",
-      "ai-adapters",
+      this.adapterDirOverride ?? resolve(this.repoRoot, "engine", "ai-adapters"),
       "prepare_weights_adapter.py",
     )
     if (!existsSync(adapterScript)) {
@@ -409,32 +505,40 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
       )
     }
 
-    const tmpManifestDir = join(this.repoRoot, ".scratch", "ai-weight-prep")
-    mkdirSync(tmpManifestDir, { recursive: true })
+    const tmpManifestDir = mkdtempSync(join(tmpdir(), "ms-ai-prep-"))
     const manifestPath = join(
       tmpManifestDir,
-      `prep-${request.modelSpec.id}-${Date.now()}.json`,
+      `prep-${request.modelSpec.id}.json`,
     )
-    writeFileSync(
-      manifestPath,
-      JSON.stringify({
-        modelId: request.modelSpec.id,
-        weightsRoot,
-        verifyOnly: false,
-        requiredDatasets: request.modelSpec.requiredDatasets,
-      }),
-      "utf8",
-    )
+    let outcome: { result: Record<string, unknown> | null }
+    try {
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          modelId: request.modelSpec.id,
+          weightsRoot,
+          verifyOnly: false,
+          requiredDatasets: request.modelSpec.requiredDatasets,
+        }),
+        "utf8",
+      )
 
-    const py = resolveTotalSegPythonExecutable(this.repoRoot)
-    const outcome = await this.spawnAdapterProcess({
-      command: py.command,
-      args: [...py.baseArgs, adapterScript, "--manifest", manifestPath],
-      cwd: py.cwd,
-      resultPrefix: WEIGHTS_RESULT_PREFIX,
-      signal: request.signal,
-      reportProgress: request.reportProgress,
-    })
+      const py = resolveTotalSegPythonExecutable(this.repoRoot)
+      outcome = await this.spawnAdapterProcess({
+        command: py.command,
+        args: [...py.baseArgs, adapterScript, "--manifest", manifestPath],
+        cwd: py.cwd,
+        resultPrefix: WEIGHTS_RESULT_PREFIX,
+        signal: request.signal,
+        reportProgress: request.reportProgress,
+      })
+    } finally {
+      try {
+        rmSync(tmpManifestDir, { recursive: true, force: true })
+      } catch {
+        // ignore temp cleanup errors
+      }
+    }
 
     if (!outcome.result) {
       throw new CoreStoreError(
@@ -496,9 +600,7 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
     }
 
     const adapterScript = resolve(
-      this.repoRoot,
-      "engine",
-      "ai-adapters",
+      this.adapterDirOverride ?? resolve(this.repoRoot, "engine", "ai-adapters"),
       "run_segmentation_adapter.py",
     )
     if (!existsSync(adapterScript)) {
@@ -512,6 +614,9 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
     const outDir = join(request.stagingDir, isFallback ? "ai-out-cpu" : "ai-out")
     mkdirSync(outDir, { recursive: true })
 
+    const datasetChecks = this.checkDatasets(request.modelSpec.requiredDatasets, true)
+    const computedWeightsSha256 = computeCompositeWeightsSha256(datasetChecks)
+
     writeFileSync(
       manifestPath,
       JSON.stringify({
@@ -522,6 +627,7 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
         dimensionsXYZ: request.regularGrid.dimensionsXYZ,
         voxelToWorld: request.regularGrid.voxelToWorld,
         dtype: request.volumeDtype,
+        ...(computedWeightsSha256 ? { weightsSha256: computedWeightsSha256 } : {}),
         ...(request.rescaleSlope !== undefined
           ? { rescaleSlope: request.rescaleSlope }
           : {}),
@@ -615,10 +721,16 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
           ? "partial-empty"
           : "ok"
 
+    const reportedWeightsSha256 =
+      typeof raw.weightsSha256 === "string" && raw.weightsSha256.length === 64
+        ? raw.weightsSha256
+        : computedWeightsSha256
+
     return {
       algorithmName: String(raw.algorithmName ?? "TotalSegmentator"),
       modelId: String(raw.modelId ?? request.modelSpec.id),
       modelVersion: String(raw.modelVersion ?? "1.0.0"),
+      ...(reportedWeightsSha256 ? { weightsSha256: reportedWeightsSha256 } : {}),
       deviceUsed: String(raw.deviceUsed ?? effectiveDevice),
       fellBackToCpu: isFallback,
       durationMs: Number(raw.durationMs ?? 0),
@@ -778,7 +890,7 @@ export class UvPythonAiProviderAdapter implements AiModelProviderAdapter {
         )
       })
 
-      child.once("exit", (code) => {
+      child.once("close", (code) => {
         stdoutBuf += stdoutDecoder.end()
         stderrBuf += stderrDecoder.end()
         if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf)

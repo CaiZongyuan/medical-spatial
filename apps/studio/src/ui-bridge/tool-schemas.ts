@@ -3,6 +3,8 @@ import type {
   ToolParameterSchema,
 } from "@medical-spatial/agent-sdk"
 import {
+  AiListModelsInputSchema,
+  AiRunSegmentationInputSchema,
   AnnotationCreatePointInputSchema,
   ApplyPatchInputSchema,
   CommentInspectInputSchema,
@@ -692,6 +694,47 @@ export function getStudioToolSchemaCatalog(): Readonly<
         overrides: {
           authorizationId: { type: "string", description: "Auth card ID." },
           expectedBindingDigestSha256: { type: "string", description: "Binding SHA256." },
+        },
+        actionKind: "compute",
+      },
+    ),
+
+    "ai.listModels": projectFromContract(
+      {
+        id: "ai.listModels",
+        workflowGroup: "case_ai",
+        description: "List specialized medical AI models, weights, and GPU status.",
+        effect: "read",
+        idempotencyRequired: false,
+        schema: AiListModelsInputSchema,
+      },
+      {
+        hostBoundFields: ["configKey"],
+        pickFields: ["includeDisabled"],
+        overrides: {
+          includeDisabled: { type: "boolean", description: "Include disabled models." },
+        },
+        actionKind: "read",
+      },
+    ),
+
+    "ai.runSegmentation": projectFromContract(
+      {
+        id: "ai.runSegmentation",
+        workflowGroup: "case_ai",
+        description: "Run Core-governed specialized AI segmentation on pinned volume.",
+        effect: "derive",
+        idempotencyRequired: true,
+        schema: AiRunSegmentationInputSchema,
+      },
+      {
+        hostBoundFields: ["volume", "runId", "configKey", "idempotencyKey"],
+        pickFields: ["modelId", "backend", "device", "autoReconstruct3d"],
+        overrides: {
+          modelId: { type: "string", description: "Model ID (e.g. liver_lesions)." },
+          backend: { type: "string", description: "Provider backend." },
+          device: { type: "string", description: "auto|gpu|cpu." },
+          autoReconstruct3d: { type: "boolean", description: "Auto build 3D mesh." },
         },
         actionKind: "compute",
       },

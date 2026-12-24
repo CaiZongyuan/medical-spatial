@@ -1520,6 +1520,27 @@ export function createStudioPiToolRegistry(
           }
         },
       },
+      {
+        name: "ai.listModels",
+        description:
+          "List specialized medical AI models, composite weight readiness, licenses, and GPU status.",
+        sideEffectKind: "read",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          const out = await options.client.ai.listModels({
+            workspaceId: scope.workspaceId,
+            includeDisabled: args.includeDisabled !== false,
+          })
+          return {
+            output: out,
+            externalReceiptId: `ai-models:${scope.workspaceId}`,
+            observationSummary: `Listed ${out.models.length} specialized AI models (gpu=${out.runtime.gpuName ?? "cpu"})`,
+          }
+        },
+      },
     ]
   }
 
@@ -2278,6 +2299,67 @@ export function createStudioPiToolRegistry(
             externalReceiptId:
               out.operationReceipt?.operationId ?? authorizationId,
             observationSummary: `Executed isolated Python script for ${authorizationId} (status=${out.authorization.status}; approvedHead unchanged)`,
+          }
+        },
+      },
+      {
+        name: "ai.runSegmentation",
+        description:
+          "Run Core-governed specialized medical AI segmentation on the pinned volume (candidate only; human approval still required).",
+        sideEffectKind: "compute",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent !== "edit") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `ai.runSegmentation requires taskIntent="edit" (current: "${scope.taskIntent}").`,
+            )
+          }
+          if (!scope.pinnedVolumeRef) {
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "pinnedVolumeRef is required to invoke ai.runSegmentation.",
+            )
+          }
+          const handle = await options.client.ai.runSegmentation(
+            {
+              volume: scope.pinnedVolumeRef,
+              ...(typeof args.modelId === "string" && args.modelId.trim()
+                ? { modelId: args.modelId.trim() }
+                : {}),
+              ...(typeof args.backend === "string"
+                ? {
+                    backend: args.backend as
+                      | "totalsegmentator"
+                      | "heuristic-smoke"
+                      | "http",
+                  }
+                : {}),
+              ...(typeof args.device === "string"
+                ? { device: args.device as "auto" | "gpu" | "cpu" }
+                : {}),
+              ...(typeof args.autoReconstruct3d === "boolean"
+                ? { autoReconstruct3d: args.autoReconstruct3d }
+                : {}),
+              ...(scope.runId ? { runId: scope.runId } : {}),
+              resultMode: "derived-segmentation-set",
+            },
+            {
+              workspaceId: scope.workspaceId,
+              projectId: scope.projectId,
+              idempotencyKey: ctx.idempotencyKey,
+            },
+          )
+          const done = await handle.waitForResult()
+          metrics.coreWriteCalls += 1
+          if (handle.replayed) metrics.coreDuplicateWriteCalls += 1
+          return {
+            output: done.output,
+            externalReceiptId: done.receipt?.operationId ?? handle.jobId,
+            observationSummary: `AI segmentation ${done.output.modelId} completed (status=${done.output.predictionStatus}, candidate=${done.output.segmentation.id}@${done.output.segmentation.revision}; human approval required)`,
           }
         },
       },

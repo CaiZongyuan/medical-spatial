@@ -45,11 +45,13 @@ import {
   XCircleIcon,
   XIcon,
 } from "lucide-react"
-import type {
-  AgentChatImageAttachment,
-  AgentChatMessage,
-  LlmLocalProviderSummary,
+import {
+  AiRunSegmentationOutputSchema,
+  type AgentChatImageAttachment,
+  type AgentChatMessage,
+  type LlmLocalProviderSummary,
 } from "@medical-spatial/contracts"
+import { createStudioClient } from "@/lib/studio-core"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { StudioContextInspectorOverlay } from "@/components/agent/StudioContextInspectorOverlay"
@@ -1422,9 +1424,21 @@ export function StudioClinMeshAgentSidebar({
     })
   }, [updateActiveSession])
 
+  const coreJobIdsRef = React.useRef<Set<string>>(new Set())
+
   const cancelLocalAiJob = React.useCallback(
     async (jobId: string) => {
       if (!connection) return
+      const wsId = viewContextRef.current.workspaceId || connection.workspaceId
+      if (coreJobIdsRef.current.has(jobId) && wsId) {
+        try {
+          const client = createStudioClient({ ...connection, workspaceId: wsId }, fetchImpl)
+          await client.cancelJob(jobId, { workspaceId: wsId })
+          return
+        } catch {
+          // fall through to legacy cancel
+        }
+      }
       const base = connection.baseUrl.replace(/\/+$/, "")
       try {
         await (fetchImpl ?? globalThis.fetch)(
@@ -1436,6 +1450,205 @@ export function StudioClinMeshAgentSidebar({
       }
     },
     [buildCoreHeaders, connection, fetchImpl],
+  )
+
+  const subscribeCoreAiJob = React.useCallback(
+    async (opts: {
+      readonly jobId: string
+      readonly workspaceId: string
+      readonly projectId?: string
+      readonly kind: AgentLiveJobState["kind"]
+      readonly title: string
+      readonly startedAtMs: number
+      readonly signal?: AbortSignal
+      readonly onUpdate: (state: AgentLiveJobState) => void
+    }): Promise<{
+      readonly status: AgentLiveJobState["status"]
+      readonly message: string
+      readonly error: string | null
+      readonly result: Record<string, unknown> | null
+      readonly logs: readonly string[]
+    }> => {
+      if (!connection) {
+        return { status: "failed", message: "未连接到 Core 服务", error: "未连接到 Core 服务", result: null, logs: [] }
+      }
+      coreJobIdsRef.current.add(opts.jobId)
+      const client = createStudioClient(
+        { ...connection, workspaceId: opts.workspaceId },
+        fetchImpl,
+      )
+      const ac = new AbortController()
+      let lastSeq = 0
+      let finalized = false
+      let lastProgress = 5
+      let lastPhase = opts.kind === "download-model" ? "weights" : "preparing"
+      let lastMessage = "Core AI 任务已入队…"
+
+      const onParentAbort = () => {
+        void client.cancelJob(opts.jobId, { workspaceId: opts.workspaceId }).catch(() => {})
+        ac.abort()
+      }
+      opts.signal?.addEventListener("abort", onParentAbort, { once: true })
+
+      const reconcile = async () => {
+        const latest = await client.getJob(opts.jobId, {
+          workspaceId: opts.workspaceId,
+        })
+        lastProgress =
+          latest.status === "succeeded"
+            ? 100
+            : (latest.progress?.percent ?? lastProgress)
+        lastPhase = latest.progress?.phase ?? latest.status
+        lastMessage =
+          latest.progress?.message ??
+          latest.error?.message ??
+          (latest.status === "succeeded" ? "AI 任务已完成" : latest.status)
+        opts.onUpdate({
+          jobId: opts.jobId,
+          kind: opts.kind,
+          title: opts.title,
+          status: latest.status,
+          progress: lastProgress,
+          phase: lastPhase,
+          message: lastMessage,
+          logs: [],
+          startedAtMs: opts.startedAtMs,
+        })
+        return latest
+      }
+
+      try {
+        let attempts = 0
+        while (!finalized && !ac.signal.aborted && attempts < 5) {
+          attempts += 1
+          try {
+            for await (const msg of client.subscribeEvents({
+              workspaceId: opts.workspaceId,
+              ...(opts.projectId ? { projectId: opts.projectId } : {}),
+              ...(lastSeq > 0 ? { afterSeq: lastSeq } : {}),
+              follow: true,
+              reconnect: false,
+              signal: ac.signal,
+            })) {
+              if (ac.signal.aborted || finalized) break
+              if (msg.kind !== "event") continue
+              const evt = msg.event
+              if (typeof evt.sequence === "number" && evt.sequence > lastSeq) {
+                lastSeq = evt.sequence
+              }
+              const evtJobId =
+                evt.jobId ??
+                (typeof evt.payload.jobId === "string" ? evt.payload.jobId : null)
+              if (evtJobId !== opts.jobId) continue
+
+              if (
+                evt.eventType === "job.succeeded" ||
+                evt.eventType === "job.failed" ||
+                evt.eventType === "job.cancelled"
+              ) {
+                const latest = await reconcile()
+                finalized = true
+                return {
+                  status: latest.status,
+                  message: lastMessage,
+                  error: latest.error?.message ?? null,
+                  result:
+                    latest.result && typeof latest.result === "object"
+                      ? (latest.result as Record<string, unknown>)
+                      : null,
+                  logs: [],
+                }
+              }
+
+              const prog = evt.payload.progress as
+                | { percent?: number; phase?: string; message?: string }
+                | undefined
+              lastProgress =
+                typeof prog?.percent === "number"
+                  ? Math.max(lastProgress, prog.percent)
+                  : lastProgress
+              lastPhase = prog?.phase ?? lastPhase
+              lastMessage = prog?.message ?? lastMessage
+              opts.onUpdate({
+                jobId: opts.jobId,
+                kind: opts.kind,
+                title: opts.title,
+                status:
+                  evt.eventType === "job.validating"
+                    ? "validating"
+                    : evt.eventType === "job.cancelling"
+                      ? "cancelling"
+                      : "running",
+                progress: lastProgress,
+                phase: lastPhase,
+                message: lastMessage,
+                logs: [],
+                startedAtMs: opts.startedAtMs,
+              })
+            }
+          } catch {
+            // Reconcile authoritative Core job state on SSE drop
+          }
+
+          if (opts.signal?.aborted) {
+            const cancelled: AgentLiveJobState = {
+              jobId: opts.jobId,
+              kind: opts.kind,
+              title: opts.title,
+              status: "cancelled",
+              progress: lastProgress,
+              phase: "cancelled",
+              message: "已手动停止任务",
+              logs: [],
+              startedAtMs: opts.startedAtMs,
+            }
+            opts.onUpdate(cancelled)
+            return {
+              status: "cancelled",
+              message: "已手动停止任务",
+              error: null,
+              result: null,
+              logs: [],
+            }
+          }
+
+          const latest = await reconcile()
+          if (
+            latest.status === "succeeded" ||
+            latest.status === "failed" ||
+            latest.status === "cancelled"
+          ) {
+            finalized = true
+            return {
+              status: latest.status,
+              message: lastMessage,
+              error: latest.error?.message ?? null,
+              result:
+                latest.result && typeof latest.result === "object"
+                  ? (latest.result as Record<string, unknown>)
+                  : null,
+              logs: [],
+            }
+          }
+          await new Promise((r) => window.setTimeout(r, Math.min(1500, 300 * attempts)))
+        }
+        const finalSnap = await reconcile()
+        return {
+          status: finalSnap.status,
+          message: lastMessage,
+          error: finalSnap.error?.message ?? null,
+          result:
+            finalSnap.result && typeof finalSnap.result === "object"
+              ? (finalSnap.result as Record<string, unknown>)
+              : null,
+          logs: [],
+        }
+      } finally {
+        opts.signal?.removeEventListener("abort", onParentAbort)
+        coreJobIdsRef.current.delete(opts.jobId)
+      }
+    },
+    [connection, fetchImpl],
   )
 
   const pollLocalAiJob = React.useCallback(
@@ -2077,35 +2290,58 @@ export function StudioClinMeshAgentSidebar({
               continue
             }
 
-            // 3. List Local AI Segmentation Models (GET /v1/cases/models)
+            // 3. List Local AI Segmentation Models (Core `ai.listModels` with legacy fallback)
             if (fnName === "ai_list_local_models") {
               const tMod = performance.now()
               try {
-                const base = connection.baseUrl.replace(/\/+$/, "")
-                const res = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models`, {
-                  headers: buildCoreHeaders(),
-                })
-                const body = (await res.json().catch(() => ({}))) as {
-                  ok?: boolean
-                  data?: { models?: Array<{ id?: string; displayName?: string; label?: string }> }
-                  error?: { message?: string }
-                }
-                const ok = res.ok && body.ok === true
-                if (ok && Array.isArray(body.data?.models)) {
-                  const nextMap: Record<string, string> = {}
-                  for (const m of body.data.models) {
-                    if (m.id && (m.displayName || m.label)) {
-                      nextMap[m.id] = m.displayName || m.label!
+                const wsId = viewContextRef.current.workspaceId || connection.workspaceId
+                let dataPayload: unknown = null
+                let ok = false
+                let errMsg: string | undefined
+                if (wsId) {
+                  try {
+                    const sdk = createStudioClient({ ...connection, workspaceId: wsId }, fetchImpl)
+                    const listed = await sdk.ai.listModels({ workspaceId: wsId, includeDisabled: true })
+                    dataPayload = listed
+                    ok = true
+                    const nextMap: Record<string, string> = {}
+                    for (const m of listed.models) {
+                      nextMap[m.id] = m.displayName || m.label
                     }
+                    localModelDisplayNamesRef.current = nextMap
+                  } catch (coreErr) {
+                    errMsg = coreErr instanceof Error ? coreErr.message : String(coreErr)
                   }
-                  localModelDisplayNamesRef.current = nextMap
+                }
+                if (!ok) {
+                  const base = connection.baseUrl.replace(/\/+$/, "")
+                  const res = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models`, {
+                    headers: buildCoreHeaders(),
+                  })
+                  const body = (await res.json().catch(() => ({}))) as {
+                    ok?: boolean
+                    data?: { models?: Array<{ id?: string; displayName?: string; label?: string }> }
+                    error?: { message?: string }
+                  }
+                  ok = res.ok && body.ok === true
+                  dataPayload = body.data
+                  errMsg = body.error?.message || errMsg
+                  if (ok && Array.isArray(body.data?.models)) {
+                    const nextMap: Record<string, string> = {}
+                    for (const m of body.data.models) {
+                      if (m.id && (m.displayName || m.label)) {
+                        nextMap[m.id] = m.displayName || m.label!
+                      }
+                    }
+                    localModelDisplayNamesRef.current = nextMap
+                  }
                 }
                 executedSteps.push({
                   id: `st-mod-${tc.id}`,
                   tool: fnName,
                   domain: "core-read",
                   ok,
-                  summary: ok ? "已查询本机 AI 分割模型与权重就绪状态" : body.error?.message || "本机 AI 模型服务未启用",
+                  summary: ok ? "已查询 Core AI 分割模型与复合权重状态" : errMsg || "本机 AI 模型服务未启用",
                   durationMs: Math.max(12, Math.round(performance.now() - tMod)),
                 })
                 patchLiveTurn({ workSteps: [...executedSteps] })
@@ -2113,7 +2349,7 @@ export function StudioClinMeshAgentSidebar({
                   role: "tool",
                   toolCallId: tc.id,
                   toolName: fnName,
-                  content: JSON.stringify(ok ? { ok: true, data: body.data } : { ok: false, error: body.error?.message ?? "unavailable" }),
+                  content: JSON.stringify(ok ? { ok: true, data: dataPayload } : { ok: false, error: errMsg ?? "unavailable" }),
                 })
               } catch (err) {
                 executedSteps.push({
@@ -2135,47 +2371,43 @@ export function StudioClinMeshAgentSidebar({
               continue
             }
 
-            // 3b. Autonomous Model Weight Download Tool (with live UTF-8 progress stream)
+            // 3b. Autonomous Model Weight Download Tool (Core `ai.prepareWeights` + Core SSE!)
             if (fnName === "ai_download_model_weights") {
               const tDl = performance.now()
               const modelArg =
                 typeof parsedArgs.modelId === "string" && parsedArgs.modelId.trim()
                   ? parsedArgs.modelId.trim()
                   : "liver_vessels"
-              const base = connection.baseUrl.replace(/\/+$/, "")
+              const wsId = viewContextRef.current.workspaceId || connection.workspaceId
               const startedJobMs = Date.now()
               try {
+                if (!wsId) {
+                  throw new Error("缺少当前工作空间 workspaceId")
+                }
                 setWaitingPhase("tools")
-                setWaitingDetail(`正在下载模型「${modelArg}」预训练权重…`)
+                setWaitingDetail(`正在通过 Core 准备模型「${modelArg}」预训练权重…`)
                 liveJob = {
                   kind: "download-model",
-                  title: `权重下载 · ${modelArg}`,
-                  status: "running",
+                  title: `权重准备 · ${modelArg}`,
+                  status: "queued",
                   progress: 5,
                   phase: "weights",
-                  message: `正在启动「${modelArg}」权重下载…`,
+                  message: `正在提交 Core ai.prepareWeights (${modelArg})…`,
                   logs: [],
                   startedAtMs: startedJobMs,
                 }
                 patchLiveTurn({ liveJob })
 
-                const dlRes = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models/download`, {
-                  method: "POST",
-                  headers: buildCoreHeaders(true),
-                  body: JSON.stringify({ modelId: modelArg }),
-                })
-                const dlBody = (await dlRes.json().catch(() => ({}))) as {
-                  ok?: boolean
-                  data?: { jobId: string }
-                  error?: { message?: string }
-                }
-                if (!dlRes.ok || !dlBody.ok || !dlBody.data?.jobId) {
-                  throw new Error(dlBody.error?.message || `触发权重下载失败 (HTTP ${dlRes.status})`)
-                }
-                const outcome = await pollLocalAiJob({
-                  jobId: dlBody.data.jobId,
+                const sdk = createStudioClient({ ...connection, workspaceId: wsId }, fetchImpl)
+                const handle = await sdk.ai.prepareWeights(
+                  { modelId: modelArg, verifyOnly: false },
+                  { workspaceId: wsId },
+                )
+                const outcome = await subscribeCoreAiJob({
+                  jobId: handle.jobId,
+                  workspaceId: wsId,
                   kind: "download-model",
-                  title: `权重下载 · ${modelArg}`,
+                  title: `权重准备 · ${modelArg}`,
                   startedAtMs: startedJobMs,
                   signal: ctrl.signal,
                   onUpdate: (st) => {
@@ -2190,7 +2422,7 @@ export function StudioClinMeshAgentSidebar({
                   tool: fnName,
                   domain: "compute",
                   ok,
-                  summary: ok ? `模型「${modelArg}」权重已下载就绪` : outcome.error || outcome.message,
+                  summary: ok ? `模型「${modelArg}」权重已 SHA-256 校验就绪` : outcome.error || outcome.message,
                   durationMs: Math.round(performance.now() - tDl),
                 })
                 patchLiveTurn({ workSteps: [...executedSteps], liveJob })
@@ -2210,7 +2442,7 @@ export function StudioClinMeshAgentSidebar({
                 const msg = err instanceof Error ? err.message : String(err)
                 liveJob = {
                   kind: "download-model",
-                  title: `权重下载 · ${modelArg}`,
+                  title: `权重准备 · ${modelArg}`,
                   status: "failed",
                   progress: 0,
                   phase: "error",
@@ -2223,7 +2455,7 @@ export function StudioClinMeshAgentSidebar({
                   tool: fnName,
                   domain: "compute",
                   ok: false,
-                  summary: `权重下载失败：${msg}`,
+                  summary: `权重准备失败：${msg}`,
                   durationMs: Math.round(performance.now() - tDl),
                 })
                 patchLiveTurn({ workSteps: [...executedSteps], liveJob })
@@ -2313,9 +2545,9 @@ export function StudioClinMeshAgentSidebar({
               }
 
               if (agentSettings.approvals.runUvScript === "auto") {
-                // Autonomous model loading + weight download + GPU inference + Core import + 3D VTK reconstruction!
+                // Autonomous Core `ai.runSegmentation` + Core SSE `/v1/events` progress (zero 850ms polling!)
                 const tSeg = performance.now()
-                const base = connection.baseUrl.replace(/\/+$/, "")
+                const wsId = liveCtx.workspaceId || connection.workspaceId
                 const projectId = liveCtx.study.projectId ?? liveCtx.activeProjectId
                 const [volIdRaw, volRevRaw] = liveCtx.study.volumeRefLabel.split("@")
                 const volumeId = liveCtx.study.volumeId ?? volIdRaw
@@ -2323,19 +2555,19 @@ export function StudioClinMeshAgentSidebar({
                 const startedJobMs = Date.now()
 
                 try {
-                  if (!projectId || !volumeId) {
-                    throw new Error("缺少当前检查的 projectId 或 volumeId")
+                  if (!wsId || !projectId || !volumeId) {
+                    throw new Error("缺少当前检查的 workspaceId、projectId 或 volumeId")
                   }
                   const modelDisplay =
                     localModelDisplayNamesRef.current[rawModel] || rawModel
-                  const jobTitle = `自主 AI 分割推理 · ${modelDisplay}`
+                  const jobTitle = `自主 Core AI 分割 · ${modelDisplay}`
                   liveJob = {
                     kind: "segment",
                     title: jobTitle,
-                    status: "running",
+                    status: "queued",
                     progress: 5,
-                    phase: "export",
-                    message: `正在加载「${modelDisplay}」并启动推理任务…`,
+                    phase: "preparing",
+                    message: `正在提交 Core ai.runSegmentation (${modelDisplay})…`,
                     logs: [],
                     startedAtMs: startedJobMs,
                   }
@@ -2343,36 +2575,24 @@ export function StudioClinMeshAgentSidebar({
                   setWaitingDetail(liveJob.message)
                   patchLiveTurn({ liveJob })
 
-                  const startRes = await (fetchImpl ?? globalThis.fetch)(
-                    `${base}/v1/cases/models/segment`,
+                  const sdk = createStudioClient({ ...connection, workspaceId: wsId }, fetchImpl)
+                  const handle = await sdk.ai.runSegmentation(
                     {
-                      method: "POST",
-                      headers: buildCoreHeaders(true),
-                      body: JSON.stringify({
-                        workspaceId: liveCtx.workspaceId,
-                        projectId,
-                        volumeId,
-                        volumeRevision,
-                        modelId: rawModel,
-                        ...(backend ? { backend } : {}),
-                        device,
-                        autoReconstruct3d,
-                      }),
+                      volume: { id: volumeId, revision: volumeRevision },
+                      modelId: rawModel,
+                      ...(backend ? { backend } : {}),
+                      device,
+                      fallbackToCpu: true,
+                      resultMode: "derived-segmentation-set",
+                      autoReconstruct3d,
                     },
+                    { workspaceId: wsId, projectId },
                   )
-                  const startBody = (await startRes.json().catch(() => ({}))) as {
-                    ok?: boolean
-                    data?: { jobId: string; message?: string }
-                    error?: { message?: string }
-                  }
-                  if (!startRes.ok || !startBody.ok || !startBody.data?.jobId) {
-                    throw new Error(
-                      startBody.error?.message || `启动分割任务失败 (HTTP ${startRes.status})`,
-                    )
-                  }
 
-                  const outcome = await pollLocalAiJob({
-                    jobId: startBody.data.jobId,
+                  const outcome = await subscribeCoreAiJob({
+                    jobId: handle.jobId,
+                    workspaceId: wsId,
+                    projectId,
                     kind: "segment",
                     title: jobTitle,
                     startedAtMs: startedJobMs,
@@ -2385,9 +2605,13 @@ export function StudioClinMeshAgentSidebar({
                   })
 
                   const ok = outcome.status === "succeeded"
+                  const parsedOut =
+                    ok && outcome.result
+                      ? AiRunSegmentationOutputSchema.safeParse(outcome.result)
+                      : null
                   if (ok) {
                     await onStudyMutated?.()
-                    await new Promise((r) => window.setTimeout(r, 450))
+                    await new Promise((r) => window.setTimeout(r, 300))
                   }
                   const updatedStudy = viewContextRef.current.study
                   executedSteps.push({
@@ -2396,7 +2620,7 @@ export function StudioClinMeshAgentSidebar({
                     domain: "compute",
                     ok,
                     summary: ok
-                      ? `已完成「${(outcome.result?.displayName as string | undefined) || rawModel}」自动分割并载入视口`
+                      ? `已完成「${parsedOut?.success ? parsedOut.data.displayName : rawModel}」Core AI 分割 (${parsedOut?.success ? parsedOut.data.predictionStatus : "ok"})`
                       : outcome.error || outcome.message,
                     durationMs: Math.round(performance.now() - tSeg),
                   })
@@ -2409,7 +2633,7 @@ export function StudioClinMeshAgentSidebar({
                       ok,
                       status: outcome.status,
                       message: outcome.message,
-                      result: outcome.result,
+                      result: parsedOut?.success ? parsedOut.data : outcome.result,
                       updatedActiveStudy: updatedStudy
                         ? {
                             segmentationRefLabel: updatedStudy.segmentationRefLabel,
@@ -2429,7 +2653,7 @@ export function StudioClinMeshAgentSidebar({
                   const msg = err instanceof Error ? err.message : String(err)
                   liveJob = {
                     kind: "segment",
-                    title: `自主 AI 分割推理 · ${rawModel}`,
+                    title: `自主 Core AI 分割 · ${rawModel}`,
                     status: "failed",
                     progress: 0,
                     phase: "error",
@@ -2458,8 +2682,8 @@ export function StudioClinMeshAgentSidebar({
 
               approval = {
                 id: `apr-seg-${Date.now()}`,
-                title: `本地 AI 自动分割 · ${rawModel}`,
-                commandSummary: `POST /v1/cases/models/segment · model=${rawModel} · backend=${backend ?? "default"} · device=${device}`,
+                title: `Core AI 自动分割 · ${rawModel}`,
+                commandSummary: `POST /v1/operations/ai.runSegmentation · model=${rawModel} · backend=${backend ?? "default"} · device=${device}`,
                 reason,
                 status: "pending",
                 onApproveSegmentation: {
@@ -2892,14 +3116,14 @@ export function StudioClinMeshAgentSidebar({
     const liveStudy = viewContextRef.current.study
     if (turn.approval.onApproveSegmentation && connection && liveStudy) {
       const segReq = turn.approval.onApproveSegmentation
-      const base = connection.baseUrl.replace(/\/+$/, "")
+      const wsId = viewContextRef.current.workspaceId || connection.workspaceId
       const projectId = liveStudy.projectId ?? viewContextRef.current.activeProjectId
       const [volIdRaw, volRevRaw] = liveStudy.volumeRefLabel.split("@")
       const volumeId = liveStudy.volumeId ?? volIdRaw
       const volumeRevision = liveStudy.volumeRevision ?? (Number(volRevRaw) || 1)
       const startedAtMs = Date.now()
-      const jobTitle = `本地 AI 分割 · ${segReq.modelDisplayName || segReq.modelId}`
-      if (!projectId || !volumeId) {
+      const jobTitle = `Core AI 分割 · ${segReq.modelDisplayName || segReq.modelId}`
+      if (!wsId || !projectId || !volumeId) {
         patchApproval({
           jobProgress: {
             kind: "segment",
@@ -2907,7 +3131,7 @@ export function StudioClinMeshAgentSidebar({
             status: "failed",
             progress: 0,
             phase: "error",
-            message: "缺少当前检查的 projectId 或 volumeId",
+            message: "缺少当前检查的 workspaceId、projectId 或 volumeId",
             logs: [],
             startedAtMs,
           },
@@ -2918,45 +3142,37 @@ export function StudioClinMeshAgentSidebar({
         jobProgress: {
           kind: "segment",
           title: jobTitle,
-          status: "running",
+          status: "queued",
           progress: 5,
-          phase: "export",
-          message: "正在启动本地 uv AI 分割任务…",
+          phase: "preparing",
+          message: "正在提交 Core ai.runSegmentation 任务…",
           logs: [],
           startedAtMs,
         },
       })
       try {
-        const res = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models/segment`, {
-          method: "POST",
-          headers: buildCoreHeaders(true),
-          body: JSON.stringify({
-            workspaceId: viewContextRef.current.workspaceId,
-            projectId,
-            volumeId,
-            volumeRevision,
+        const sdk = createStudioClient({ ...connection, workspaceId: wsId }, fetchImpl)
+        const handle = await sdk.ai.runSegmentation(
+          {
+            volume: { id: volumeId, revision: volumeRevision },
             modelId: segReq.modelId,
             ...(segReq.backend ? { backend: segReq.backend } : {}),
             ...(segReq.device ? { device: segReq.device } : {}),
+            fallbackToCpu: true,
+            resultMode: "derived-segmentation-set",
             ...(segReq.autoReconstruct3d !== undefined
               ? { autoReconstruct3d: segReq.autoReconstruct3d }
               : {}),
-          }),
-        })
-        const body = (await res.json().catch(() => ({}))) as {
-          ok?: boolean
-          data?: { jobId: string }
-          error?: { message?: string }
-        }
-        if (!res.ok || !body.ok || !body.data?.jobId) {
-          throw new Error(body.error?.message || `启动分割失败 (HTTP ${res.status})`)
-        }
-        const outcome = await pollLocalAiJob({
-          jobId: body.data.jobId,
+          },
+          { workspaceId: wsId, projectId },
+        )
+        const outcome = await subscribeCoreAiJob({
+          jobId: handle.jobId,
+          workspaceId: wsId,
+          projectId,
           kind: "segment",
           title: jobTitle,
           startedAtMs,
-          maxTicks: 480,
           onUpdate: (st) => patchApproval({ jobProgress: st }),
         })
         if (outcome.status === "succeeded") {

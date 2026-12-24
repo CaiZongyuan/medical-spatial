@@ -4,7 +4,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
+  AiRunSegmentationOutputSchema,
   SCHEMA_VERSION,
+  SseEventEnvelopeSchema,
   type AiListModelsOutput,
   type AiRunSegmentationOutput,
   type ArtifactRef,
@@ -286,6 +288,30 @@ function makeMockAiListOutput(): AiListModelsOutput {
   }
 }
 
+function makeValidSseFrame(envelope: {
+  readonly sequence: number
+  readonly eventType: string
+  readonly workspaceId: string
+  readonly projectId: string | null
+  readonly jobId: string
+  readonly operationId: string
+  readonly payload: Record<string, unknown>
+}): string {
+  const validated = SseEventEnvelopeSchema.parse({
+    schemaVersion: SCHEMA_VERSION,
+    sequence: envelope.sequence,
+    eventType: envelope.eventType,
+    workspaceId: envelope.workspaceId,
+    projectId: envelope.projectId,
+    jobId: envelope.jobId,
+    operationId: envelope.operationId,
+    actorId: "clinician",
+    createdAt: MOCK_TIME,
+    payload: envelope.payload,
+  })
+  return `id: ${validated.sequence}\nevent: ${validated.eventType}\ndata: ${JSON.stringify(validated)}\n\n`
+}
+
 function makeSseResponse(chunks: readonly string[]): Response {
   const encoder = new TextEncoder()
   const stream = new ReadableStream<Uint8Array>({
@@ -397,22 +423,56 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
     expect(metrics.unionDice).toBeCloseTo(0.6667, 3)
     expect(metrics.volumeDeltaMl).toBeCloseTo(-1.4, 3)
     expect(metrics.missedConnectedComponents).toBe(1)
+
+    // Empty AI prediction (0 mL) vs non-empty reference (2.5 mL) on an empty axial slice MUST NOT report Dice 1.000!
+    const emptyAiSeg = makeSeg("seg-empty", "AI 008 (0 lesions)", [
+      { id: "p0", num: 1, label: "AI Tumor", vox: 0, ml: 0 },
+    ])
+    const emptySliceMetrics = computeSegmentationComparisonMetrics({
+      primarySeg,
+      comparedSeg: emptyAiSeg,
+      primarySliceUnionMask: new Uint8Array(64),
+      comparedSliceUnionMask: new Uint8Array(64),
+      sliceWidth: 8,
+      sliceHeight: 8,
+    })
+    expect(emptySliceMetrics.unionDice).toBe(0)
+    expect(emptySliceMetrics.sliceBothEmpty).toBe(true)
+
+    // Two non-empty 3D segmentations that both happen to be empty on slice Z=0 return unionDice: null (本层均无标注), NOT 1.000!
+    const bothEmptySlice = computeSegmentationComparisonMetrics({
+      primarySeg,
+      comparedSeg,
+      primarySliceUnionMask: new Uint8Array(64),
+      comparedSliceUnionMask: new Uint8Array(64),
+      sliceWidth: 8,
+      sliceHeight: 8,
+    })
+    expect(bothEmptySlice.unionDice).toBeNull()
+    expect(bothEmptySlice.sliceBothEmpty).toBe(true)
   })
 
-  it("drives LocalAiSegmentationSheet through Core ai.listModels, SSE 5-stage ai.runSegmentation, and dual human governance actions", async () => {
+  it("drives LocalAiSegmentationSheet through Core ai.listModels, single-connection schema-valid SSE 5-stage progress without reconnect loop, and dual human governance actions", async () => {
     const aiListOut = makeMockAiListOutput()
-    const runResult: AiRunSegmentationOutput = {
+    const runResult: AiRunSegmentationOutput = AiRunSegmentationOutputSchema.parse({
       schemaVersion: SCHEMA_VERSION,
       workspaceId: "ws-b5-studio",
       projectId: "proj-b5-studio",
+      volume: { id: "vol-liver-ct", revision: 1 },
       modelId: "liver_lesions",
       displayName: "肝脏病灶专检模型 (Dataset 591)",
       providerId: "uv-python",
       backend: "heuristic-smoke",
       deviceUsed: "cuda:0",
       fellBackToCpu: false,
+      resultMode: "derived-segmentation-set",
       predictionStatus: "ok",
       segmentation: { id: "seg-ai-new-591", revision: 1 },
+      draftId: null,
+      submitJobId: "job-submit-591",
+      segmentCount: 1,
+      nonEmptySegmentCount: 1,
+      emptySegmentCount: 0,
       segments: [
         {
           segmentId: "pred-liver-lesions",
@@ -423,15 +483,19 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
           volumeMm3: 105,
           volumeMl: 0.105,
           bboxIjk: [1, 5, 1, 5, 2, 5],
+          logicalMaskSha256: MOCK_SHA,
+          objectDigestSha256: MOCK_SHA,
         },
       ],
-      surfaces: [],
+      surfaceRefs: [],
       durationMs: 320,
       runId: null,
-    }
+    })
 
-    let sseRequested = false
+    let sseOpenCount = 0
+    let getJobCallCount = 0
     let runRequestedPayload: Record<string, unknown> | null = null
+    let pushSseCompletion!: () => void
 
     const fetchMock: typeof globalThis.fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString()
@@ -464,41 +528,60 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
         )
       }
       if (url.includes("/v1/events")) {
-        sseRequested = true
-        return makeSseResponse([
-          `id: 1\nevent: job.progress\ndata: ${JSON.stringify({
-            schemaVersion: SCHEMA_VERSION,
-            type: "job.progress",
-            sequence: 1,
-            workspaceId: "ws-b5-studio",
-            projectId: "proj-b5-studio",
-            createdAt: MOCK_TIME,
-            payload: {
-              jobId: "job-ai-sse-1",
-              progress: {
-                percent: 45,
-                phase: "inferring",
-                message: "AI 推理中",
-                updatedAt: MOCK_TIME,
-              },
-            },
-          })}\n\n`,
-          `id: 2\nevent: job.completed\ndata: ${JSON.stringify({
-            schemaVersion: SCHEMA_VERSION,
-            type: "job.completed",
-            sequence: 2,
-            workspaceId: "ws-b5-studio",
-            projectId: "proj-b5-studio",
-            createdAt: MOCK_TIME,
-            payload: {
-              jobId: "job-ai-sse-1",
-              status: "succeeded",
-              result: runResult,
-            },
-          })}\n\n`,
-        ])
+        sseOpenCount += 1
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                makeValidSseFrame({
+                  sequence: 1,
+                  eventType: "job.started",
+                  workspaceId: "ws-b5-studio",
+                  projectId: "proj-b5-studio",
+                  jobId: "job-ai-sse-1",
+                  operationId: "ai.runSegmentation",
+                  payload: {
+                    jobId: "job-ai-sse-1",
+                    status: "running",
+                    progress: {
+                      percent: 45,
+                      phase: "inferring",
+                      message: "AI 推理中 (45%)",
+                      updatedAt: MOCK_TIME,
+                    },
+                  },
+                }),
+              ),
+            )
+            pushSseCompletion = () => {
+              controller.enqueue(
+                encoder.encode(
+                  makeValidSseFrame({
+                    sequence: 2,
+                    eventType: "job.succeeded",
+                    workspaceId: "ws-b5-studio",
+                    projectId: "proj-b5-studio",
+                    jobId: "job-ai-sse-1",
+                    operationId: "ai.runSegmentation",
+                    payload: {
+                      jobId: "job-ai-sse-1",
+                      status: "succeeded",
+                    },
+                  }),
+                ),
+              )
+              controller.close()
+            }
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        })
       }
       if (url.includes("/v1/jobs/job-ai-sse-1")) {
+        getJobCallCount += 1
         return new Response(
           JSON.stringify({
             ok: true,
@@ -580,7 +663,7 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
         ?.textContent,
     ).toContain("Apache-2.0")
 
-    // Trigger Core ai.runSegmentation
+    // Trigger Core ai.runSegmentation -> verify live mid-flight SSE 45% BEFORE completion and ZERO premature GET!
     const runBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="local-ai-seg-run-btn"]',
     )
@@ -588,9 +671,22 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
     await act(async () => {
       runBtn!.click()
     })
-    await flushUi(120)
+    await flushUi(60)
 
-    expect(sseRequested).toBe(true)
+    expect(sseOpenCount).toBe(1)
+    expect(getJobCallCount).toBe(0)
+    expect(
+      container.querySelector('[data-testid="ai-job-sse-progress"]')?.textContent,
+    ).toContain("45%")
+
+    // Deliver job.succeeded on the SAME SSE connection (still sseOpenCount === 1, no reconnect loop!)
+    await act(async () => {
+      pushSseCompletion()
+    })
+    await flushUi(80)
+
+    expect(sseOpenCount).toBe(1)
+    expect(getJobCallCount).toBe(1)
     expect(runRequestedPayload).not.toBeNull()
     expect(onCompleted).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -638,18 +734,25 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
   it("renders calm empty-prediction banner outside canvas with 3 chips, multi-model comparison (max 2), and Space quick-peek", async () => {
     const study = makeStudy()
     const aiListOut = makeMockAiListOutput()
-    const emptyResult: AiRunSegmentationOutput = {
+    const emptyResult: AiRunSegmentationOutput = AiRunSegmentationOutputSchema.parse({
       schemaVersion: SCHEMA_VERSION,
       workspaceId: "ws-b5-studio",
       projectId: study.projectId,
+      volume: study.volumeRef,
       modelId: "liver_vessels",
       displayName: "AI 008",
       providerId: "uv-python",
       backend: "heuristic-smoke",
       deviceUsed: "cpu",
       fellBackToCpu: false,
+      resultMode: "derived-segmentation-set",
       predictionStatus: "empty",
       segmentation: { id: "seg-empty-0007", revision: 1 },
+      draftId: null,
+      submitJobId: "job-submit-empty",
+      segmentCount: 1,
+      nonEmptySegmentCount: 0,
+      emptySegmentCount: 1,
       segments: [
         {
           segmentId: "pred-liver-tumor",
@@ -660,12 +763,14 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
           volumeMm3: 0,
           volumeMl: 0,
           bboxIjk: null,
+          logicalMaskSha256: MOCK_SHA,
+          objectDigestSha256: MOCK_SHA,
         },
       ],
-      surfaces: [],
+      surfaceRefs: [],
       durationMs: 120,
       runId: null,
-    }
+    })
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString()
@@ -807,19 +912,18 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
       }
       if (url.includes("/v1/events")) {
         return makeSseResponse([
-          `id: 1\nevent: job.completed\ndata: ${JSON.stringify({
-            schemaVersion: SCHEMA_VERSION,
-            type: "job.completed",
+          makeValidSseFrame({
             sequence: 1,
+            eventType: "job.succeeded",
             workspaceId: "ws-b5-studio",
             projectId: study.projectId,
-            createdAt: MOCK_TIME,
+            jobId: "job-empty-0007",
+            operationId: "ai.runSegmentation",
             payload: {
               jobId: "job-empty-0007",
               status: "succeeded",
-              result: emptyResult,
             },
-          })}\n\n`,
+          }),
         ])
       }
       if (url.includes("/v1/jobs/job-empty-0007")) {
@@ -979,12 +1083,16 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
     expect(compareChip).not.toBeNull()
     expect(draftChip).not.toBeNull()
 
-    // Click [新建草稿] chip
+    // Click [新建草稿] chip -> drafts from the empty AI prediction segmentationRef (`seg-empty-0007`)!
     await act(async () => {
       draftChip!.click()
     })
     await flushUi(40)
-    expect(onCreateDraft).toHaveBeenCalled()
+    expect(onCreateDraft).toHaveBeenCalledWith(
+      expect.anything(),
+      "seg-empty-0007",
+      1,
+    )
 
     // Click [叠加对比] chip -> opens comparison popover in Inspector layers tab
     await act(async () => {
@@ -1057,6 +1165,30 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
     expect(primaryViewport?.getAttribute("data-comparison-peek-hidden")).toBe(
       "false",
     )
+
+    // Toggle synchronized side-by-side multi-model comparison!
+    const sbsToggle = container.querySelector<HTMLButtonElement>(
+      '[data-testid="comparison-side-by-side-toggle"]',
+    )
+    expect(sbsToggle).not.toBeNull()
+    await act(async () => {
+      sbsToggle!.click()
+    })
+    await flushUi(40)
+    expect(
+      container.querySelector('[data-testid="comparison-side-by-side-stage"]'),
+    ).not.toBeNull()
+    expect(
+      container.querySelector('[data-testid="comparison-sbs-primary-viewport"]'),
+    ).not.toBeNull()
+    expect(
+      container.querySelector('[data-testid="comparison-sbs-compared-viewport"]'),
+    ).not.toBeNull()
+    // Switch back to overlay mode
+    await act(async () => {
+      sbsToggle!.click()
+    })
+    await flushUi(30)
 
     // Click [尝试 591 病灶模型] chip -> reopens sheet pre-selected to liver_lesions!
     await act(async () => {
@@ -1161,5 +1293,214 @@ describe("Phase 2 / B5 Studio AI Platform UX (Recommendations, SSE 5-Stage, Empt
     expect(
       container.querySelector('[data-testid="surface-3d-source-chips"]'),
     ).not.toBeNull()
+  })
+
+  it("reconnects to an in-flight Core AI job on study mount/reload with sheet closed, restoring topbar progress pill and inline cancel", async () => {
+    const study = makeStudy()
+    let cancelCalled = false
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/operations/workspace.inspect")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            operationId: "workspace.inspect",
+            operationVersion: "1.0.0",
+            data: {
+              schemaVersion: SCHEMA_VERSION,
+              protocolVersion: 1,
+              workspaceId: "ws-b5-studio",
+              workspace: {
+                schemaVersion: SCHEMA_VERSION,
+                workspaceId: "ws-b5-studio",
+                createdAt: MOCK_TIME,
+                sqlite: {
+                  driver: "node:sqlite",
+                  sqliteVersion: "3.47.0",
+                  schemaUserVersion: 12,
+                  foreignKeysEnabled: true,
+                  journalMode: "wal",
+                  synchronousMode: "NORMAL",
+                  busyTimeoutMs: 5000,
+                },
+                appliedMigrations: [
+                  { version: 12, name: "v12_ai_model_configs", appliedAt: MOCK_TIME },
+                ],
+                layout: {
+                  databaseFile: "core.sqlite",
+                  assetsDir: "assets/sha256",
+                  stagingDir: "staging",
+                  cacheDir: "cache/derived",
+                  exportsDir: "exports",
+                },
+              },
+              projects: [],
+              totalProjectCount: 0,
+              nextProjectCursor: null,
+              activeJobs: [
+                {
+                  schemaVersion: SCHEMA_VERSION,
+                  jobId: "job-inflight-reconnect",
+                  workspaceId: "ws-b5-studio",
+                  projectId: study.projectId,
+                  actorId: "clinician",
+                  operationId: "ai.runSegmentation",
+                  operationName: "ai.runSegmentation",
+                  operationVersion: "1.0.0",
+                  idempotencyKey: "k-reconn",
+                  inputHash: MOCK_SHA,
+                  status: "running",
+                  progress: {
+                    percent: 62,
+                    phase: "inferring",
+                    message: "AI 推理中 (62%)",
+                    updatedAt: MOCK_TIME,
+                  },
+                  result: null,
+                  receipt: null,
+                  error: null,
+                  createdAt: MOCK_TIME,
+                  updatedAt: MOCK_TIME,
+                  completedAt: null,
+                },
+              ],
+              availableOperationIds: [
+                "ai.listModels",
+                "ai.runSegmentation",
+                "annotation.applyStroke",
+              ],
+              latestEventSequence: 5,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      }
+      if (url.includes("/v1/jobs/job-inflight-reconnect/cancel")) {
+        cancelCalled = true
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              schemaVersion: SCHEMA_VERSION,
+              jobId: "job-inflight-reconnect",
+              workspaceId: "ws-b5-studio",
+              projectId: study.projectId,
+              actorId: "clinician",
+              operationId: "ai.runSegmentation",
+              operationName: "ai.runSegmentation",
+              operationVersion: "1.0.0",
+              idempotencyKey: "k-reconn",
+              inputHash: MOCK_SHA,
+              status: "cancelling",
+              progress: {
+                percent: 62,
+                phase: "cancelling",
+                message: "取消中",
+                updatedAt: MOCK_TIME,
+              },
+              result: null,
+              receipt: null,
+              error: null,
+              createdAt: MOCK_TIME,
+              updatedAt: MOCK_TIME,
+              completedAt: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      }
+      if (url.includes("/v1/events")) {
+        // Keep SSE open until abort so job remains active during test
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              try {
+                controller.close()
+              } catch {
+                // ignore
+              }
+            })
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        })
+      }
+      if (url.includes("/operations/")) {
+        const opName = url.split("/operations/")[1]?.split("?")[0] ?? "op"
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            operationId: opName,
+            operationVersion: "1.0.0",
+            data: {
+              schemaVersion: SCHEMA_VERSION,
+              items: [],
+              comments: [],
+              reviews: [],
+              scenes: [],
+              landmarks: [],
+              meshes: [],
+              measurements: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true, items: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    const connection: StudioConnectionConfig = {
+      baseUrl: "http://127.0.0.1:43199",
+      token: "tok-b5",
+      workspaceId: "ws-b5-studio",
+    }
+    const client = createStudioClient(connection, mockFetch)
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={client}
+          workspaceId="ws-b5-studio"
+          study={study}
+          sliceIndex={2}
+          activeDraftId={null}
+          connection={connection}
+          fetchImpl={mockFetch}
+          localAiSegSheetOpen={false}
+          onSliceChange={() => {}}
+          onSelectDraft={() => {}}
+          onCreateDraft={async () => {
+            throw new Error("unused")
+          }}
+          onOpenImportSeg={() => {}}
+          onReturnToProject={() => {}}
+          onRefreshStudy={async () => {}}
+        />,
+      )
+    })
+    await flushUi(100)
+
+    // Sheet is CLOSED, yet topbar pill shows live 62% progress AND inline cancel button!
+    expect(container.querySelector('[data-testid="local-ai-seg-sheet"]')).toBeNull()
+    const topbarBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="study-local-ai-seg-btn"]',
+    )
+    const cancelBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="study-local-ai-cancel-btn"]',
+    )
+    expect(topbarBtn?.textContent).toContain("62%")
+    expect(cancelBtn).not.toBeNull()
+
+    await act(async () => {
+      cancelBtn!.click()
+    })
+    await flushUi(50)
+    expect(cancelCalled).toBe(true)
   })
 })

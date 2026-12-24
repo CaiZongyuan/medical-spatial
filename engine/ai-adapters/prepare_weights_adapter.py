@@ -45,22 +45,33 @@ def _emit_progress(percent: int, phase: str, message: str) -> None:
     )
 
 
+WEIGHT_CHECKPOINT_SUFFIXES = (".pth", ".pt", ".onnx")
+WEIGHT_HASHED_SUFFIXES = (".pth", ".pt", ".onnx", ".json")
+
+
 def _hash_dataset_dir(ds_dir: Path) -> tuple[bool, str | None]:
+    """Stream-hash all model weight/config files using the exact canonical format shared with Node."""
     if not ds_dir.is_dir():
         return False, None
     weight_files = sorted(
-        p for p in ds_dir.rglob("*") if p.is_file() and (p.suffix in (".pth", ".pt", ".onnx", ".json") or p.name.startswith("checkpoint"))
+        (
+            p
+            for p in ds_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in WEIGHT_HASHED_SUFFIXES
+        ),
+        key=lambda p: p.relative_to(ds_dir).as_posix(),
     )
-    has_marker = any(p.suffix == ".pth" for p in weight_files) or any(
-        d.is_dir() and d.name == "fold_0" for d in ds_dir.rglob("fold_0")
+    has_non_empty_checkpoint = any(
+        p.suffix.lower() in WEIGHT_CHECKPOINT_SUFFIXES and p.stat().st_size > 0
+        for p in weight_files
     )
-    if not has_marker:
+    if not has_non_empty_checkpoint:
         return False, None
     h = hashlib.sha256()
     for wf in weight_files:
         rel = wf.relative_to(ds_dir).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
+        size = wf.stat().st_size
+        h.update(f"{rel}\0{size}\0".encode("utf-8"))
         with wf.open("rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 h.update(chunk)

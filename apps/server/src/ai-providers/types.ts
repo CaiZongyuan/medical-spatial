@@ -404,6 +404,7 @@ interface GpuWaiter {
 
 export class GpuConcurrencyMutex {
   private active = 0
+  private currentLimit = 1
   private readonly queue: GpuWaiter[] = []
 
   get activeCount(): number {
@@ -414,6 +415,16 @@ export class GpuConcurrencyMutex {
     return this.queue.length
   }
 
+  get limit(): number {
+    return this.currentLimit
+  }
+
+  setLimit(concurrencyLimit: number): void {
+    const nextLimit = Math.max(1, Math.min(4, Math.trunc(concurrencyLimit || 1)))
+    this.currentLimit = nextLimit
+    this.drain()
+  }
+
   async acquire(
     concurrencyLimit: number,
     options?: {
@@ -421,7 +432,7 @@ export class GpuConcurrencyMutex {
       onQueued?: (position: number) => void
     },
   ): Promise<() => void> {
-    const limit = Math.max(1, Math.min(4, Math.trunc(concurrencyLimit || 1)))
+    this.setLimit(concurrencyLimit)
     if (options?.signal?.aborted) {
       throw new CoreStoreError(
         "CANCELLED",
@@ -430,9 +441,9 @@ export class GpuConcurrencyMutex {
       )
     }
 
-    if (this.active < limit) {
+    if (this.active < this.currentLimit) {
       this.active += 1
-      return this.makeReleaser(limit)
+      return this.makeReleaser()
     }
 
     const position = this.queue.length + 1
@@ -469,20 +480,24 @@ export class GpuConcurrencyMutex {
       this.queue.push(waiter)
     })
 
-    return this.makeReleaser(limit)
+    return this.makeReleaser()
   }
 
-  private makeReleaser(limit: number): () => void {
+  private drain(): void {
+    while (this.active < this.currentLimit && this.queue.length > 0) {
+      const next = this.queue.shift()!
+      this.active += 1
+      next.resolve()
+    }
+  }
+
+  private makeReleaser(): () => void {
     let released = false
     return () => {
       if (released) return
       released = true
       this.active = Math.max(0, this.active - 1)
-      if (this.active < limit && this.queue.length > 0) {
-        const next = this.queue.shift()!
-        this.active += 1
-        next.resolve()
-      }
+      this.drain()
     }
   }
 }

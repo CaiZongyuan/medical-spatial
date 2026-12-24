@@ -15,7 +15,14 @@ export interface AgentLiveJobState {
   readonly jobId?: string
   readonly kind: "segment" | "download-model" | "install-runtime"
   readonly title: string
-  readonly status: "queued" | "running" | "succeeded" | "failed" | "cancelled"
+  readonly status:
+    | "queued"
+    | "running"
+    | "validating"
+    | "cancelling"
+    | "succeeded"
+    | "failed"
+    | "cancelled"
   readonly progress: number
   readonly phase: string
   readonly message: string
@@ -24,20 +31,20 @@ export interface AgentLiveJobState {
 }
 
 const SEGMENT_STAGES = [
-  { id: "export", label: "导出CT" },
-  { id: "weights", label: "权重/加载" },
-  { id: "predict", label: "模型推理" },
-  { id: "import", label: "Core入库" },
-  { id: "reconstruct", label: "3D重建" },
+  { id: "preparing", label: "准备影像" },
+  { id: "weights", label: "校验权重" },
+  { id: "inferring", label: "模型推理" },
+  { id: "publishing", label: "Core入库" },
+  { id: "reconstructing", label: "3D重建" },
 ] as const
 
 function resolveStageIndex(phase: string, status: AgentLiveJobState["status"]): number {
   if (status === "succeeded") return SEGMENT_STAGES.length
   const p = phase.toLowerCase()
-  if (p.includes("reconstruct")) return 4
-  if (p.includes("import")) return 3
-  if (p.includes("predict") || p.includes("resampl") || p.includes("saving")) return 2
-  if (p.includes("weight") || p.includes("load") || p.includes("download")) return 1
+  if (p.includes("reconstruct") || p.includes("done")) return 4
+  if (p.includes("publish") || p.includes("validat") || p.includes("import")) return 3
+  if (p.includes("infer") || p.includes("predict") || p.includes("resampl") || p.includes("saving")) return 2
+  if (p.includes("weight") || p.includes("load") || p.includes("download") || p.includes("verif")) return 1
   return 0
 }
 
@@ -55,7 +62,11 @@ export function AgentLiveJobCard({
   readonly job: AgentLiveJobState
   readonly onCancel?: (jobId: string) => void
 }) {
-  const running = job.status === "queued" || job.status === "running"
+  const running =
+    job.status === "queued" ||
+    job.status === "running" ||
+    job.status === "validating" ||
+    job.status === "cancelling"
   const [logsExpanded, setLogsExpanded] = React.useState(running)
   const [nowMs, setNowMs] = React.useState(() => Date.now())
   const logRef = React.useRef<HTMLPreElement | null>(null)

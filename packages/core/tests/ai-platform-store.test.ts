@@ -133,11 +133,13 @@ function makeDeterministicMaskSetWorkerAdapter(): AlgorithmGatewayWorkerAdapter 
         })
         const objectDigestSha256 = sha256CanonicalJson({
           version: 1,
-          regularGrid: req.targetGrid,
+          grid: req.targetGrid,
           segmentId: seg.targetSegmentId,
           segmentNumber: seg.targetSegmentNumber,
           label: seg.targetSegmentLabel,
-          sliceDigests,
+          segmentedPropertyCategory: null,
+          segmentedPropertyType: null,
+          sliceDigestsSha256: sliceDigests,
         })
 
         let ckptFile: string | null = null
@@ -695,6 +697,77 @@ describe("Core SQLite Migration v12 (ai_model_configs) & Multi-Segment algorithm
     expect(emptyOut.overlapSummary).toEqual([])
     expect(containsLocalFilesystemPath(JSON.stringify(emptyOut))).toBe(false)
 
+    // Verify canonical objectDigestSha256 parity with Python seg_import.py via Core's own buildEmptyStagedSegmentResult (HV-8)
+    const noWorkerRegistry = registerDefaultCoreOperations(
+      new OperationRegistry({
+        resolveStore: () => store,
+        listWorkspaceIds: () => ["ws-multi-seg"],
+      }),
+    )
+    const coreEmptyRes = await noWorkerRegistry.execute({
+      operationId: ALGORITHM_SUBMIT_OP_ID,
+      workspaceId: "ws-multi-seg",
+      projectId: "proj-crlm",
+      principal,
+      idempotencyKey: "k-submit-core-empty-hv8",
+      input: {
+        resultType: "derived-segmentation-set",
+        declaredAlgorithm: {
+          algorithmName: "TotalSegmentator",
+          algorithmVersion: "2.14.0",
+          environment: "uv-python-cpu",
+          modelId: "liver_vessels",
+          device: "cpu",
+          durationMs: 210,
+          parameters: { case: "case0007-core-path" },
+        },
+        declaredInputs: {
+          sourceVolume: volRef,
+          sourceVolumeDigestSha256: volDigest,
+        },
+        targetGrid: grid,
+        maskSetPayload: {
+          segments: [
+            {
+              targetSegmentId: "pred-vessels",
+              targetSegmentNumber: 1,
+              targetSegmentLabel: "AI Liver Vessels",
+              empty: true,
+            },
+          ],
+        },
+        name: "AI 008 case0007 Core Empty Path",
+      },
+    })
+    expect(coreEmptyRes.kind).toBe("job")
+    if (coreEmptyRes.kind !== "job") return
+    const coreEmptyJob = await waitForJobTerminal(store, coreEmptyRes.job.jobId)
+    expect(coreEmptyJob.status).toBe("succeeded")
+    const coreEmptyOut = AlgorithmSubmitResultOutputSchema.parse(coreEmptyJob.result)
+
+    const emptySegRev = store.getRevision(coreEmptyOut.segmentation!)
+    expect(emptySegRev).not.toBeNull()
+    const emptySegPayload = SegmentationPayloadSchema.parse(emptySegRev!.payload)
+    const [nx, ny, nz] = grid.dimensionsXYZ
+    const expectedEmptySliceTok = sha256Bytes(
+      Buffer.from(`empty-slice\0${ny}x${nx}`, "ascii"),
+    )
+    const expectedSliceDigests = Array.from({ length: nz }, () => expectedEmptySliceTok)
+    const expectedObjDigest = sha256CanonicalJson({
+      version: 1,
+      grid,
+      segmentId: "pred-vessels",
+      segmentNumber: 1,
+      label: "AI Liver Vessels",
+      segmentedPropertyCategory: null,
+      segmentedPropertyType: null,
+      sliceDigestsSha256: expectedSliceDigests,
+    })
+    const vesselsRecord = emptySegPayload.segments.find(
+      (s) => s.segmentId === "pred-vessels",
+    )
+    expect(vesselsRecord?.objectDigestSha256).toBe(expectedObjDigest)
+
     // 3. Core ai.listModels & ai.configureModels enforce RBAC & expose Dataset 591
     const listRes = await registry.execute({
       operationId: AI_LIST_MODELS_OP_ID,
@@ -710,7 +783,7 @@ describe("Core SQLite Migration v12 (ai_model_configs) & Multi-Segment algorithm
       expect(data.models.find((m) => m.id === "liver_segments")?.requiredDatasets.map((d) => d.taskId)).toEqual([297, 8, 570])
     }
 
-    // Read-only principal MUST get PERMISSION_DENIED on ai.configureModels
+    // Read-only principal, AI worker child token, and segment-restricted principal MUST be rejected on ai.configureModels!
     const readOnlyPrincipal = makePrincipal({
       actorId: "viewer-readonly",
       permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
@@ -721,6 +794,23 @@ describe("Core SQLite Migration v12 (ai_model_configs) & Multi-Segment algorithm
         workspaceId: "ws-multi-seg",
         principal: readOnlyPrincipal,
         idempotencyKey: "k-ro-cfg",
+        input: { defaultModelId: "liver_lesions" },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    const aiChildPrincipal = makePrincipal({
+      actorId: "ai-worker-child-abc123",
+      permissions: [
+        SERVICE_PERMISSIONS.WORKSPACE_READ,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      ],
+    })
+    await expect(
+      registry.execute({
+        operationId: AI_CONFIGURE_MODELS_OP_ID,
+        workspaceId: "ws-multi-seg",
+        principal: aiChildPrincipal,
+        idempotencyKey: "k-child-cfg",
         input: { defaultModelId: "liver_lesions" },
       }),
     ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })

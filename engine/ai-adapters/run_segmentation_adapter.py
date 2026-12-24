@@ -418,6 +418,10 @@ def _run_totalsegmentator(
                     if m_xyz.ndim > 3:
                         m_xyz = np.squeeze(m_xyz)
                     mask_zyx = np.transpose(m_xyz > 0, (2, 1, 0))
+                    if mask_zyx.shape != ct_zyx.shape:
+                        raise ValueError(
+                            f"Predicted mask shape {mask_zyx.shape} does not match source volume shape {ct_zyx.shape} for '{fname}'."
+                        )
                 else:
                     mask_zyx = np.zeros(ct_zyx.shape, dtype=bool)
                 entries.append(
@@ -493,6 +497,10 @@ def main() -> int:
         else:
             prediction_status = "ok"
 
+        weights_sha256 = manifest.get("weightsSha256")
+        if not isinstance(weights_sha256, str) or len(weights_sha256) != 64:
+            weights_sha256 = None
+
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         _emit_progress(
             75,
@@ -506,6 +514,7 @@ def main() -> int:
                     "algorithmName": algorithm_name,
                     "modelId": model_id,
                     "modelVersion": model_version,
+                    **({"weightsSha256": weights_sha256} if weights_sha256 else {}),
                     "deviceUsed": device_used,
                     "durationMs": duration_ms,
                     "predictionStatus": prediction_status,

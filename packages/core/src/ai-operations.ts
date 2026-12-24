@@ -398,10 +398,29 @@ function buildFallbackInspect(
   }
 }
 
+function isAiWorkerChildPrincipal(principal: AuthPrincipal): boolean {
+  return (
+    principal.actorId.startsWith("ai-worker-child-") ||
+    principal.actorId.startsWith("uv-study-segment-")
+  )
+}
+
 function assertUnscopedWorkspaceAiAdmin(
   principal: AuthPrincipal,
   operationId: string,
 ): void {
+  if (isAiWorkerChildPrincipal(principal)) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `AI worker child principal "${principal.actorId}" is not authorized to invoke "${operationId}".`,
+      {
+        details: {
+          reason: "AI_CHILD_PRINCIPAL_FORBIDDEN",
+          operationId,
+        },
+      },
+    )
+  }
   if (
     typeof principal.commentGrantId === "string" &&
     principal.commentGrantId.trim().length > 0
@@ -597,11 +616,39 @@ export function registerBuiltinAiOperations(
       rawInput,
       resolveStore,
     }) => {
-      if (principal.actorId.startsWith("ai-worker-child-")) {
+      if (isAiWorkerChildPrincipal(principal)) {
         throw new CoreStoreError(
           "PERMISSION_DENIED",
           "AI worker child tokens cannot recursively launch ai.runSegmentation.",
           { details: { reason: "RECURSIVE_AI_EXECUTION_FORBIDDEN" } },
+        )
+      }
+      if (
+        typeof principal.commentGrantId === "string" &&
+        principal.commentGrantId.trim().length > 0
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment-grant-scoped principal "${principal.actorId}" cannot launch full-project ai.runSegmentation.`,
+          {
+            details: {
+              reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+              operationId: AI_RUN_SEGMENTATION_OP_ID,
+              grantId: principal.commentGrantId.trim(),
+            },
+          },
+        )
+      }
+      if (Array.isArray(principal.allowedSegments)) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Segment-restricted principal "${principal.actorId}" cannot launch full-project ai.runSegmentation.`,
+          {
+            details: {
+              reason: "SEGMENT_RESTRICTED_PRINCIPAL_FORBIDDEN",
+              operationId: AI_RUN_SEGMENTATION_OP_ID,
+            },
+          },
         )
       }
       if (!projectId || rawInput === null || typeof rawInput !== "object") {

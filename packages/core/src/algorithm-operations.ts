@@ -1253,13 +1253,13 @@ function buildEmptyStagedSegmentResult(params: {
   })
   const objectDigestSha256 = sha256CanonicalJson({
     version: 1,
-    regularGrid: params.targetGrid,
+    grid: params.targetGrid,
     segmentId: params.segmentId,
     segmentNumber: params.segmentNumber,
     label: params.label,
-    category: null,
-    type: null,
-    sliceDigests: sliceDigestsSha256,
+    segmentedPropertyCategory: null,
+    segmentedPropertyType: null,
+    sliceDigestsSha256,
   })
   const checkpointManifest = {
     schemaVersion: SCHEMA_VERSION,

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { promisify } from "node:util"
@@ -16,7 +17,10 @@ import { CoreStoreError } from "@medical-spatial/core"
 import { MedicalSpatialApiError, createClient } from "@medical-spatial/sdk"
 import { afterEach, describe, expect, it } from "vitest"
 import {
+  AI_MODEL_CATALOG,
+  GpuConcurrencyMutex,
   HttpInferenceAiProviderAdapter,
+  UvPythonAiProviderAdapter,
   type UvPythonAiProviderOptions,
 } from "../src/ai-providers/index.js"
 import { ensureWorkspaceService } from "../src/service-manager.js"
@@ -694,4 +698,426 @@ describe("Phase 2 / B5 Specialized Medical AI Platform Core Operations, Provider
     expect(finalCancelled.status).toBe("cancelled")
     slowCancelMode = false
   }, 60_000)
+
+  it("enforces HV-1/HV-2/HV-3/HV-5 security hardening, Node/Python weightsSha256 parity, real subprocess kill/OOM, local-mask-draft, autoReconstruct3d, runId, and live HTTP inference with HU calibration", async () => {
+    // --- 1. HV-5: GpuConcurrencyMutex dynamic limit increase (wakes waiters) & decrease (prevents over-concurrency) ---
+    const mutex = new GpuConcurrencyMutex()
+    const relA = await mutex.acquire(1)
+    let bAcquired = false
+    const pB = mutex.acquire(1).then((rel) => {
+      bAcquired = true
+      return rel
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(bAcquired).toBe(false)
+    // Increasing limit 1 -> 2 immediately wakes waiter B!
+    mutex.setLimit(2)
+    const relB = await pB
+    expect(bAcquired).toBe(true)
+    expect(mutex.activeCount).toBe(2)
+
+    // Decreasing limit 2 -> 1 prevents waiter C from acquiring until active drops below 1!
+    let cAcquired = false
+    const pC = mutex.acquire(1).then((rel) => {
+      cAcquired = true
+      return rel
+    })
+    relA()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(cAcquired).toBe(false)
+    expect(mutex.activeCount).toBe(1)
+    relB()
+    const relC = await pC
+    expect(cAcquired).toBe(true)
+    relC()
+
+    // --- 2. HV-1 (Path traversal) + HV-2 (307 redirect block) + Live loopback HTTP HU calibration ---
+    const stagingDir = mkdtempSync(join(tmpdir(), "ms-http-sec-"))
+    cleanups.push(() => rmSync(stagingDir, { recursive: true, force: true }))
+    const volPath = join(stagingDir, "vol.bin")
+    writeFileSync(volPath, new Uint8Array(8 * 8 * 4 * 2))
+
+    const captured: { body: Record<string, unknown> | null } = { body: null }
+    let httpMode: "ok" | "traversal" | "redirect" = "ok"
+    const httpServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on("data", (chunk: Buffer) => chunks.push(chunk))
+      req.on("end", () => {
+        captured.body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>
+        if (httpMode === "redirect") {
+          res.statusCode = 307
+          res.setHeader("Location", "https://evil.example.com/exfiltrate")
+          res.end()
+          return
+        }
+        const mask = Buffer.alloc(8 * 8 * 4, 0)
+        mask[0] = 1
+        mask[1] = 1
+        res.statusCode = 200
+        res.setHeader("Content-Type", "application/json")
+        res.end(
+          JSON.stringify({
+            modelName: "LoopbackTritonMock",
+            modelVersion: "2.0.0",
+            device: "gpu",
+            segments: [
+              {
+                segmentId: httpMode === "traversal" ? "../../pwned" : "http-lesion",
+                segmentNumber: 1,
+                label: "HTTP Lesion",
+                maskBase64: mask.toString("base64"),
+                dimensionsXYZ: [8, 8, 4],
+                offsetIjk: [0, 0, 0],
+              },
+            ],
+          }),
+        )
+      })
+    })
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", () => r()))
+    cleanups.push(
+      () => new Promise<void>((r) => httpServer.close(() => r())),
+    )
+    const httpPort = (httpServer.address() as { port: number }).port
+    const httpEndpoint = `http://127.0.0.1:${httpPort}`
+    const httpAdapter = new HttpInferenceAiProviderAdapter()
+    const spec591 = AI_MODEL_CATALOG.find((m) => m.id === "liver_lesions")!
+    const baseReq = {
+      workspaceId: "ws-http",
+      projectId: "proj-http",
+      config: {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: "ws-http",
+        configKey: "default",
+        defaultModelId: "liver_lesions",
+        backend: "http" as const,
+        device: "gpu" as const,
+        gpuConcurrencyLimit: 1,
+        autoReconstruct3d: false,
+        modelEndpoint: httpEndpoint,
+        modelPresets: {},
+        backendLabels: {},
+        updatedBy: null,
+        updatedAt: new Date().toISOString(),
+      },
+      modelSpec: spec591,
+      backend: "http" as const,
+      device: "gpu" as const,
+      fallbackToCpu: false,
+      volumePath: volPath,
+      volumeDtype: "int16" as const,
+      rescaleSlope: 1.5,
+      rescaleIntercept: -1024,
+      regularGrid: makeCtGrid(),
+      stagingDir,
+      signal: new AbortController().signal,
+      reportProgress: () => {},
+    }
+
+    // Live loopback HTTP inference passes HU calibration (rescaleSlope/rescaleIntercept)
+    const httpOk = await httpAdapter.runSegmentation(baseReq)
+    expect(httpOk.predictionStatus).toBe("ok")
+    expect(httpOk.segments[0]!.voxelCount).toBe(2)
+    expect(captured.body?.rescaleSlope).toBe(1.5)
+    expect(captured.body?.rescaleIntercept).toBe(-1024)
+
+    // HV-1: Malicious traversal segmentId is rejected before writing any file outside staging!
+    httpMode = "traversal"
+    await expect(httpAdapter.runSegmentation(baseReq)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    })
+    expect(existsSync(resolve(stagingDir, "http-out", "http-mask-../../pwned.u8.bin"))).toBe(false)
+
+    // HV-2: 307 redirect is blocked (redirect: "error")!
+    httpMode = "redirect"
+    await expect(httpAdapter.runSegmentation(baseReq)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    })
+
+    // --- 3. Spec High #2: Empty fold_0 dir NOT ready + Node/Python weightsSha256 byte-for-byte parity ---
+    const weightsDir = mkdtempSync(join(tmpdir(), "ms-weights-parity-"))
+    cleanups.push(() => rmSync(weightsDir, { recursive: true, force: true }))
+    const emptyFoldDir = join(weightsDir, "Dataset591_liver_lesions", "fold_0")
+    mkdirSync(emptyFoldDir, { recursive: true })
+    const uvProvider = new UvPythonAiProviderAdapter({ weightsRootDir: weightsDir })
+    const emptyVerify = await uvProvider.prepareWeights({
+      config: baseReq.config,
+      modelSpec: spec591,
+      verifyOnly: true,
+      signal: new AbortController().signal,
+      reportProgress: () => {},
+    })
+    expect(emptyVerify.ready).toBe(false)
+    expect(emptyVerify.weightsSha256).toBeNull()
+
+    // Populate non-empty checkpoint -> Node (verifyOnly=true) & Python (verifyOnly=false) MUST produce IDENTICAL weightsSha256!
+    writeFileSync(join(emptyFoldDir, "checkpoint_final.pth"), Buffer.from("REAL_WEIGHT_BYTES_591"))
+    writeFileSync(join(weightsDir, "Dataset591_liver_lesions", "plans.json"), JSON.stringify({ v: 1 }))
+
+    const nodeVerify = await uvProvider.prepareWeights({
+      config: baseReq.config,
+      modelSpec: spec591,
+      verifyOnly: true,
+      signal: new AbortController().signal,
+      reportProgress: () => {},
+    })
+    const pyVerify = await uvProvider.prepareWeights({
+      config: baseReq.config,
+      modelSpec: spec591,
+      verifyOnly: false,
+      signal: new AbortController().signal,
+      reportProgress: () => {},
+    })
+    expect(nodeVerify.ready).toBe(true)
+    expect(pyVerify.ready).toBe(true)
+    expect(nodeVerify.weightsSha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(pyVerify.weightsSha256).toBe(nodeVerify.weightsSha256)
+
+    // --- 4. HV-3 RBAC + weightsSha256 on real run + local-mask-draft + autoReconstruct3d + runId ---
+    let issuedChildToken: string | null = null
+    const { svc, baseUrl, adminToken, volMultiRef: volRichRef } = await startAiService({
+      weightsRootDir: weightsDir,
+      onChildTokenIssued: ({ token }) => {
+        issuedChildToken = token
+      },
+    })
+    const adminSdk = createClient({
+      baseUrl,
+      token: adminToken,
+      workspaceId: "ws-b5-ai",
+      projectId: "proj-liver",
+    })
+
+    // Create a ResearchRun and run real heuristic-smoke WITH autoReconstruct3d + runId + ready weights!
+    const pc = adminSdk.projects.open("proj-liver")
+    const runCreated = await pc.runs.create({
+      title: "B5 AI Audit Run",
+      inputRevisions: [{ role: "volume", artifact: volRichRef }],
+      idempotencyKey: "k-b5-run-create",
+    })
+    const fullRunHandle = await adminSdk.ai.runSegmentation(
+      {
+        volume: volRichRef,
+        modelId: "liver_lesions",
+        backend: "heuristic-smoke",
+        device: "cpu",
+        resultMode: "derived-segmentation-set",
+        autoReconstruct3d: true,
+        runId: runCreated.run.runId,
+      },
+      { idempotencyKey: "k-b5-full-recon-run" },
+    )
+    const fullRunDone = await fullRunHandle.waitForResult({ pollIntervalMs: 40 })
+    const fullRunOut = AiRunSegmentationOutputSchema.parse(fullRunDone.output)
+    expect(fullRunOut.predictionStatus).toBe("ok")
+    expect(fullRunOut.surfaceRefs.length).toBeGreaterThanOrEqual(1)
+    expect(fullRunOut.runId).toBe(runCreated.run.runId)
+
+    // Inspect provenance -> weightsSha256 MUST match Node/Python digest!
+    const inspectedCandidate = await pc.algorithm.inspectResult(fullRunOut.segmentation)
+    expect(inspectedCandidate.externalAlgorithmProvenance.callerDeclared.weightsSha256).toBe(
+      nodeVerify.weightsSha256,
+    )
+
+    // Verify resultMode: "local-mask-draft" updates an open draft cleanly
+    const draftCreated = await pc.drafts.create({
+      base: fullRunOut.segmentation,
+      idempotencyKey: "k-b5-draft-create",
+    })
+    const draftSegHandle = await adminSdk.ai.runSegmentation(
+      {
+        volume: volRichRef,
+        modelId: "liver_lesions",
+        backend: "heuristic-smoke",
+        device: "cpu",
+        resultMode: "local-mask-draft",
+        draftId: draftCreated.draft.draftId,
+        expectedHead: draftCreated.draft.head,
+        targetSegmentId: "pred-liver-lesions",
+      },
+      { idempotencyKey: "k-b5-draft-mode" },
+    )
+    const draftSegDone = await draftSegHandle.waitForResult({ pollIntervalMs: 40 })
+    expect(draftSegDone.output.resultMode).toBe("local-mask-draft")
+    expect(draftSegDone.output.draftId).toBe(draftCreated.draft.draftId)
+    expect(draftSegDone.output.segmentation.revision).toBe(2)
+
+    // HV-3: Completed job's child token MUST be revoked (401), AND a live ai-worker-child-* token
+    // MUST still be rejected (403) on ai.configureModels, ai.prepareWeights, and ai.runSegmentation!
+    expect(issuedChildToken).toBeTruthy()
+    const revokedChildSdk = createClient({
+      baseUrl: svc.baseUrl,
+      token: issuedChildToken!,
+      workspaceId: "ws-b5-ai",
+      projectId: "proj-liver",
+    })
+    await expect(
+      revokedChildSdk.ai.listModels(),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED", httpStatus: 401 })
+
+    const liveChildToken = svc.runtime.authManager.issueCredential({
+      principal: {
+        actorId: "ai-worker-child-live-test",
+        actorType: "service",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-b5-ai"],
+        allowedProjects: ["ws-b5-ai:proj-liver"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+          SERVICE_PERMISSIONS.PROJECT_READ,
+          SERVICE_PERMISSIONS.PROJECT_WRITE,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+        ],
+      },
+    }).token
+    const childSdk = createClient({
+      baseUrl: svc.baseUrl,
+      token: liveChildToken,
+      workspaceId: "ws-b5-ai",
+      projectId: "proj-liver",
+    })
+    await expect(
+      childSdk.ai.configureModels(
+        { defaultModelId: "liver_vessels" },
+        { idempotencyKey: "k-child-cfg-deny" },
+      ),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED", httpStatus: 403 })
+    await expect(
+      childSdk.ai.prepareWeights(
+        { modelId: "liver_lesions", verifyOnly: true },
+        { idempotencyKey: "k-child-prep-deny" },
+      ),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED", httpStatus: 403 })
+    await expect(
+      childSdk.ai.runSegmentation(
+        { volume: volRichRef, modelId: "liver_lesions", backend: "heuristic-smoke" },
+        { idempotencyKey: "k-child-run-deny" },
+      ),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED", httpStatus: 403 })
+
+    // HV-3: Segment-restricted principal MUST be rejected (403) on ai.runSegmentation!
+    const segScopedToken = svc.runtime.authManager.issueCredential({
+      principal: {
+        actorId: "seg-scoped-agent",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-b5-ai"],
+        allowedProjects: ["ws-b5-ai:proj-liver"],
+        allowedSegments: ["seg-only-1"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.PROJECT_READ,
+          SERVICE_PERMISSIONS.PROJECT_WRITE,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+        ],
+      },
+    }).token
+    const segScopedSdk = createClient({
+      baseUrl: svc.baseUrl,
+      token: segScopedToken,
+      workspaceId: "ws-b5-ai",
+      projectId: "proj-liver",
+    })
+    await expect(
+      segScopedSdk.ai.runSegmentation(
+        { volume: volRichRef, modelId: "liver_lesions", backend: "heuristic-smoke" },
+        { idempotencyKey: "k-seg-scoped-deny" },
+      ),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED", httpStatus: 403 })
+
+    // HV-3: Comment-grant principal MUST be rejected (403) on legacy POST /v1/cases/models/config!
+    const grantToken = svc.runtime.authManager.issueCredential({
+      principal: {
+        actorId: "grant-agent",
+        actorType: "agent",
+        principalKind: "cli",
+        commentGrantId: "cgrant-b5-1",
+        allowedWorkspaces: ["ws-b5-ai"],
+        allowedProjects: ["ws-b5-ai:proj-liver"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+        ],
+      },
+    }).token
+    const legacyResp = await svc.runtime.app.request("/v1/cases/models/config", {
+      method: "POST",
+      headers: {
+        Host: "127.0.0.1:43101",
+        Authorization: `Bearer ${grantToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ defaultModelId: "liver_vessels" }),
+    })
+    expect(legacyResp.status).toBe(403)
+
+    // --- 5. Real subprocess killProcessTree cancellation & real stderr __AI_ERROR__ CUDA_OOM ---
+    const fakeAdaptersDir = mkdtempSync(join(tmpdir(), "ms-real-subproc-"))
+    cleanups.push(() => rmSync(fakeAdaptersDir, { recursive: true, force: true }))
+
+    // Script 1: Sleeps 30s to test real process-tree kill on AbortSignal
+    const sleepAdapterPath = join(fakeAdaptersDir, "prepare_weights_adapter.py")
+    writeFileSync(
+      sleepAdapterPath,
+      [
+        "import time, sys",
+        "print('{\"type\":\"progress\",\"percent\":10,\"phase\":\"downloading\",\"message\":\"sleeping\"}', flush=True)",
+        "time.sleep(30)",
+      ].join("\n"),
+      "utf8",
+    )
+    const subprocProvider = new UvPythonAiProviderAdapter({
+      repoRoot: REPO_ROOT,
+      adapterDirOverride: fakeAdaptersDir,
+      weightsRootDir: weightsDir,
+    })
+    const cancelAc = new AbortController()
+    const cancelTimer = setTimeout(() => cancelAc.abort(), 350)
+    try {
+      await expect(
+        subprocProvider.prepareWeights({
+          config: baseReq.config,
+          modelSpec: spec591,
+          verifyOnly: false,
+          signal: cancelAc.signal,
+          reportProgress: () => {},
+        }),
+      ).rejects.toMatchObject({ code: "CANCELLED" })
+    } finally {
+      clearTimeout(cancelTimer)
+    }
+
+    // Script 2: Emits __AI_ERROR__ CUDA_OOM on GPU, succeeds on CPU fallback!
+    const oomAdapterPath = join(fakeAdaptersDir, "run_segmentation_adapter.py")
+    writeFileSync(
+      oomAdapterPath,
+      [
+        "import argparse, json, sys",
+        "from pathlib import Path",
+        "p = argparse.ArgumentParser()",
+        "p.add_argument('--manifest', required=True)",
+        "p.add_argument('--output-dir', required=True)",
+        "a = p.parse_args()",
+        "m = json.loads(Path(a.manifest).read_text('utf-8'))",
+        "if m['device'] != 'cpu':",
+        "    print('__AI_ERROR__:' + json.dumps({'code':'CUDA_OOM','message':'CUDA out of memory'}), flush=True)",
+        "    sys.exit(3)",
+        "print('__AI_RESULT__:' + json.dumps({'algorithmName':'SubprocTest','modelId':m['modelId'],'modelVersion':'1.0.0','deviceUsed':'cpu','durationMs':5,'predictionStatus':'empty','segments':[{'segmentId':'pred-1','segmentNumber':1,'label':'Empty','empty':True,'voxelCount':0,'dimensionsXYZ':m['dimensionsXYZ'],'offsetIjk':[0,0,0]}]}), flush=True)",
+      ].join("\n"),
+      "utf8",
+    )
+    const oomSubprocRes = await subprocProvider.runSegmentation({
+      ...baseReq,
+      backend: "totalsegmentator",
+      device: "gpu",
+      fallbackToCpu: true,
+    })
+    expect(oomSubprocRes.fellBackToCpu).toBe(true)
+    expect(oomSubprocRes.deviceUsed).toBe("cpu")
+    expect(oomSubprocRes.predictionStatus).toBe("empty")
+  }, 90_000)
 })

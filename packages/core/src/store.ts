@@ -25863,164 +25863,165 @@ export class WorkspaceStore {
       input.configKey ?? DEFAULT_AI_CONFIG_KEY,
       "configKey",
     )
-    const current = this.getAiModelConfig(safeKey)
-
-    const defaultModelId =
-      input.defaultModelId !== undefined
-        ? assertSafeSegment(input.defaultModelId, "defaultModelId")
-        : current.defaultModelId
-
-    const backendParsed =
-      input.backend !== undefined
-        ? AiProviderBackendIdSchema.safeParse(input.backend)
-        : { success: true as const, data: current.backend }
-    if (!backendParsed.success) {
-      throw new CoreStoreError(
-        "INVALID_ARGUMENT",
-        "Unsupported AI provider backend.",
-        { details: { field: "backend" } },
-      )
-    }
-
-    const deviceParsed =
-      input.device !== undefined
-        ? AiComputeDeviceSchema.safeParse(input.device)
-        : { success: true as const, data: current.device }
-    if (!deviceParsed.success) {
-      throw new CoreStoreError(
-        "INVALID_ARGUMENT",
-        "Unsupported AI compute device.",
-        { details: { field: "device" } },
-      )
-    }
-
-    const gpuConcurrencyLimit =
-      input.gpuConcurrencyLimit !== undefined
-        ? input.gpuConcurrencyLimit
-        : current.gpuConcurrencyLimit
-    if (
-      !Number.isInteger(gpuConcurrencyLimit) ||
-      gpuConcurrencyLimit < 1 ||
-      gpuConcurrencyLimit > MAX_AI_GPU_CONCURRENCY
-    ) {
-      throw new CoreStoreError(
-        "INVALID_ARGUMENT",
-        `gpuConcurrencyLimit must be an integer between 1 and ${MAX_AI_GPU_CONCURRENCY}.`,
-        { details: { field: "gpuConcurrencyLimit" } },
-      )
-    }
-
-    const autoReconstruct3d =
-      input.autoReconstruct3d !== undefined
-        ? Boolean(input.autoReconstruct3d)
-        : current.autoReconstruct3d
-
-    const rawEndpoint =
-      input.modelEndpoint !== undefined
-        ? input.modelEndpoint.trim()
-        : current.modelEndpoint
-    const endpointParsed = SafeAiModelEndpointSchema.safeParse(rawEndpoint)
-    if (!endpointParsed.success) {
-      throw new CoreStoreError(
-        "INVALID_ARGUMENT",
-        endpointParsed.error.issues[0]?.message ??
-          "modelEndpoint must be empty or an http(s) URL without local filesystem paths.",
-        { details: { field: "modelEndpoint" } },
-      )
-    }
-
-    const nextPresets: Record<string, AiModelPreset> = { ...current.modelPresets }
-    if (input.modelPresets !== undefined) {
-      for (const [rawMid, rawPatch] of Object.entries(input.modelPresets)) {
-        const mid = assertSafeSegment(rawMid, "modelPresets key")
-        if (rawPatch === null) {
-          delete nextPresets[mid]
-          continue
-        }
-        const patchParsed = AiModelPresetPatchSchema.safeParse(rawPatch)
-        if (!patchParsed.success) {
-          throw new CoreStoreError(
-            "INVALID_ARGUMENT",
-            patchParsed.error.issues[0]?.message ??
-              `Invalid model preset for "${mid}".`,
-            { details: { field: `modelPresets.${mid}` } },
-          )
-        }
-        const merged: AiModelPreset = { ...(nextPresets[mid] ?? {}) }
-        if ("displayName" in patchParsed.data) {
-          const val = patchParsed.data.displayName?.trim() ?? ""
-          if (val) {
-            const safeName = SafePublicTextSchema.max(80).safeParse(val)
-            if (!safeName.success) {
-              throw new CoreStoreError(
-                "INVALID_ARGUMENT",
-                safeName.error.issues[0]?.message ??
-                  "Model displayName must not leak local filesystem paths.",
-                { details: { field: `modelPresets.${mid}.displayName` } },
-              )
-            }
-            merged.displayName = safeName.data
-          } else {
-            delete merged.displayName
-          }
-        }
-        if (typeof patchParsed.data.enabled === "boolean") {
-          merged.enabled = patchParsed.data.enabled
-        }
-        if ("note" in patchParsed.data) {
-          const val = patchParsed.data.note?.trim() ?? ""
-          if (val) {
-            const safeNote = SafePublicTextSchema.max(200).safeParse(val)
-            if (!safeNote.success) {
-              throw new CoreStoreError(
-                "INVALID_ARGUMENT",
-                safeNote.error.issues[0]?.message ??
-                  "Model note must not leak local filesystem paths.",
-                { details: { field: `modelPresets.${mid}.note` } },
-              )
-            }
-            merged.note = safeNote.data
-          } else {
-            delete merged.note
-          }
-        }
-        nextPresets[mid] = merged
-      }
-    }
-
-    const nextBackendLabels: Record<string, string> = {
-      ...current.backendLabels,
-    }
-    if (input.backendLabels !== undefined) {
-      for (const [rawBid, rawLabel] of Object.entries(input.backendLabels)) {
-        const bid = assertSafeSegment(rawBid, "backendLabels key")
-        if (rawLabel === null || rawLabel.trim().length === 0) {
-          delete nextBackendLabels[bid]
-          continue
-        }
-        const trimmed = rawLabel.trim()
-        const safeLabel = SafePublicTextSchema.max(80).safeParse(trimmed)
-        if (!safeLabel.success) {
-          throw new CoreStoreError(
-            "INVALID_ARGUMENT",
-            safeLabel.error.issues[0]?.message ??
-              "Backend label must not leak local filesystem paths.",
-            { details: { field: `backendLabels.${bid}` } },
-          )
-        }
-        nextBackendLabels[bid] = safeLabel.data
-      }
-    }
-
     const updatedBy =
       input.updatedBy !== undefined && input.updatedBy !== null
         ? assertSafeSegment(input.updatedBy, "updatedBy")
         : null
     const now = this.nowFn()
     let emittedEvent: WorkspaceEvent | null = null
+    let committedConfig!: AiModelConfig
 
     this.db.exec("BEGIN IMMEDIATE;")
     try {
+      const current = this.getAiModelConfig(safeKey)
+
+      const defaultModelId =
+        input.defaultModelId !== undefined
+          ? assertSafeSegment(input.defaultModelId, "defaultModelId")
+          : current.defaultModelId
+
+      const backendParsed =
+        input.backend !== undefined
+          ? AiProviderBackendIdSchema.safeParse(input.backend)
+          : { success: true as const, data: current.backend }
+      if (!backendParsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Unsupported AI provider backend.",
+          { details: { field: "backend" } },
+        )
+      }
+
+      const deviceParsed =
+        input.device !== undefined
+          ? AiComputeDeviceSchema.safeParse(input.device)
+          : { success: true as const, data: current.device }
+      if (!deviceParsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Unsupported AI compute device.",
+          { details: { field: "device" } },
+        )
+      }
+
+      const gpuConcurrencyLimit =
+        input.gpuConcurrencyLimit !== undefined
+          ? input.gpuConcurrencyLimit
+          : current.gpuConcurrencyLimit
+      if (
+        !Number.isInteger(gpuConcurrencyLimit) ||
+        gpuConcurrencyLimit < 1 ||
+        gpuConcurrencyLimit > MAX_AI_GPU_CONCURRENCY
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `gpuConcurrencyLimit must be an integer between 1 and ${MAX_AI_GPU_CONCURRENCY}.`,
+          { details: { field: "gpuConcurrencyLimit" } },
+        )
+      }
+
+      const autoReconstruct3d =
+        input.autoReconstruct3d !== undefined
+          ? Boolean(input.autoReconstruct3d)
+          : current.autoReconstruct3d
+
+      const rawEndpoint =
+        input.modelEndpoint !== undefined
+          ? input.modelEndpoint.trim()
+          : current.modelEndpoint
+      const endpointParsed = SafeAiModelEndpointSchema.safeParse(rawEndpoint)
+      if (!endpointParsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          endpointParsed.error.issues[0]?.message ??
+            "modelEndpoint must be empty or an http(s) URL without local filesystem paths.",
+          { details: { field: "modelEndpoint" } },
+        )
+      }
+
+      const nextPresets: Record<string, AiModelPreset> = { ...current.modelPresets }
+      if (input.modelPresets !== undefined) {
+        for (const [rawMid, rawPatch] of Object.entries(input.modelPresets)) {
+          const mid = assertSafeSegment(rawMid, "modelPresets key")
+          if (rawPatch === null) {
+            delete nextPresets[mid]
+            continue
+          }
+          const patchParsed = AiModelPresetPatchSchema.safeParse(rawPatch)
+          if (!patchParsed.success) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              patchParsed.error.issues[0]?.message ??
+                `Invalid model preset for "${mid}".`,
+              { details: { field: `modelPresets.${mid}` } },
+            )
+          }
+          const merged: AiModelPreset = { ...(nextPresets[mid] ?? {}) }
+          if ("displayName" in patchParsed.data) {
+            const val = patchParsed.data.displayName?.trim() ?? ""
+            if (val) {
+              const safeName = SafePublicTextSchema.max(80).safeParse(val)
+              if (!safeName.success) {
+                throw new CoreStoreError(
+                  "INVALID_ARGUMENT",
+                  safeName.error.issues[0]?.message ??
+                    "Model displayName must not leak local filesystem paths.",
+                  { details: { field: `modelPresets.${mid}.displayName` } },
+                )
+              }
+              merged.displayName = safeName.data
+            } else {
+              delete merged.displayName
+            }
+          }
+          if (typeof patchParsed.data.enabled === "boolean") {
+            merged.enabled = patchParsed.data.enabled
+          }
+          if ("note" in patchParsed.data) {
+            const val = patchParsed.data.note?.trim() ?? ""
+            if (val) {
+              const safeNote = SafePublicTextSchema.max(200).safeParse(val)
+              if (!safeNote.success) {
+                throw new CoreStoreError(
+                  "INVALID_ARGUMENT",
+                  safeNote.error.issues[0]?.message ??
+                    "Model note must not leak local filesystem paths.",
+                  { details: { field: `modelPresets.${mid}.note` } },
+                )
+              }
+              merged.note = safeNote.data
+            } else {
+              delete merged.note
+            }
+          }
+          nextPresets[mid] = merged
+        }
+      }
+
+      const nextBackendLabels: Record<string, string> = {
+        ...current.backendLabels,
+      }
+      if (input.backendLabels !== undefined) {
+        for (const [rawBid, rawLabel] of Object.entries(input.backendLabels)) {
+          const bid = assertSafeSegment(rawBid, "backendLabels key")
+          if (rawLabel === null || rawLabel.trim().length === 0) {
+            delete nextBackendLabels[bid]
+            continue
+          }
+          const trimmed = rawLabel.trim()
+          const safeLabel = SafePublicTextSchema.max(80).safeParse(trimmed)
+          if (!safeLabel.success) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              safeLabel.error.issues[0]?.message ??
+                "Backend label must not leak local filesystem paths.",
+              { details: { field: `backendLabels.${bid}` } },
+            )
+          }
+          nextBackendLabels[bid] = safeLabel.data
+        }
+      }
+
       this.db
         .prepare(
           `INSERT INTO ai_model_configs (
@@ -26071,6 +26072,7 @@ export class WorkspaceStore {
         createdAt: now,
       })
 
+      committedConfig = this.getAiModelConfig(safeKey)
       this.db.exec("COMMIT;")
     } catch (err) {
       try {
@@ -26092,6 +26094,6 @@ export class WorkspaceStore {
       this.emitEventToListeners(emittedEvent)
     }
 
-    return this.getAiModelConfig(safeKey)
+    return committedConfig
   }
 }
