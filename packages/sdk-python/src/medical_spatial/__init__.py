@@ -14,6 +14,9 @@ from .arrays import (
     validate_binary_mask_array,
 )
 from .client import (
+    AiAPI,
+    AiPrepareWeightsJobHandle,
+    AiRunSegmentationJobHandle,
     AlgorithmSubmitJobHandle,
     Client,
     JobHandle,
@@ -74,6 +77,9 @@ __all__ = [
     "Client",
     "MedicalSpatialClient",
     "ProjectClient",
+    "AiAPI",
+    "AiPrepareWeightsJobHandle",
+    "AiRunSegmentationJobHandle",
     "JobHandle",
     "VolumeJobHandle",
     "AlgorithmSubmitJobHandle",

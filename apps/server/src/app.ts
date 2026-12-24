@@ -108,6 +108,10 @@ import {
 import { buildHealthResponse } from "./health.js"
 import { AgentLlmRuntime } from "./agent-llm-runtime.js"
 import {
+  AiRuntimeCoordinator,
+  type AiRuntimeCoordinatorOptions,
+} from "./ai-providers/index.js"
+import {
   CasePackageManager,
   type CasePackageManifestOverride,
 } from "./case-package-manager.js"
@@ -134,6 +138,10 @@ export interface ServerAppOptions {
   workerScheduler?: WorkerScheduler
   resourceBudget?: Partial<CoreResourceBudget>
   researchExecutorAdapter?: ResearchExecutorAdapter
+  aiRuntimeOptions?: Omit<
+    AiRuntimeCoordinatorOptions,
+    "authManager" | "getOperationRegistry" | "nowMs"
+  >
   m0ProbeOptions?: M0ProbeRouteOptions
   serviceId?: string
   serviceMode?: ServiceMode
@@ -186,6 +194,7 @@ export interface ServerRuntime {
   viewSessionRegistry: LiveViewSessionRegistry
   casePackageManager: CasePackageManager
   casePackageInstantiator: CasePackageInstantiator
+  aiRuntimeCoordinator: AiRuntimeCoordinator
   close(): Promise<void>
 }
 
@@ -639,6 +648,14 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     options.viewSessionRegistry ??
     new LiveViewSessionRegistry(options.nowMs ? { nowMs: options.nowMs } : undefined)
 
+  let operationRegistryRef!: OperationRegistry
+  const aiRuntimeCoordinator = new AiRuntimeCoordinator({
+    authManager,
+    getOperationRegistry: () => operationRegistryRef,
+    nowMs: options.nowMs,
+    ...options.aiRuntimeOptions,
+  })
+
   const operationRegistry =
     options.operationRegistry ??
     registerDefaultCoreOperations(
@@ -667,9 +684,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
+        aiRuntimeAdapter: aiRuntimeCoordinator,
         viewSessionRegistry,
       },
     )
+  operationRegistryRef = operationRegistry
 
   const eventRetentionLimit = options.eventRetentionLimit ?? 10_000
   const runEventRetentionLimit = options.runEventRetentionLimit ?? 10_000
@@ -1497,7 +1516,25 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           activePrincipal,
           SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
         )
-        if (evt.projectId === null) return isAdmin
+        if (evt.projectId === null) {
+          if (isAdmin) return true
+          const isUnscopedOperator =
+            hasPermission(activePrincipal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) &&
+            !(
+              typeof activePrincipal.commentGrantId === "string" &&
+              activePrincipal.commentGrantId.trim().length > 0
+            ) &&
+            !Array.isArray(activePrincipal.allowedSegments) &&
+            !activePrincipal.actorId.startsWith("ai-worker-child-") &&
+            !activePrincipal.actorId.startsWith("uv-study-segment-")
+          if (
+            isUnscopedOperator &&
+            (evt.eventType.startsWith("job.") || evt.eventType.startsWith("ai."))
+          ) {
+            return true
+          }
+          return false
+        }
         if (!isProjectAllowed(activePrincipal, workspaceId, evt.projectId)) {
           return false
         }
@@ -4945,9 +4982,90 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     }
   })
 
-  app.get("/v1/cases/models", (c) => {
+  const assertUnscopedAiRoutePrincipal = (
+    principal: AuthPrincipal,
+    actionLabel: string,
+  ): void => {
+    if (
+      (typeof principal.commentGrantId === "string" &&
+        principal.commentGrantId.trim().length > 0) ||
+      Array.isArray(principal.allowedSegments) ||
+      principal.actorId.startsWith("ai-worker-child-") ||
+      principal.actorId.startsWith("uv-study-segment-")
+    ) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" is scoped and cannot ${actionLabel}.`,
+        { details: { reason: "SCOPED_PRINCIPAL_FORBIDDEN" } },
+      )
+    }
+  }
+
+  const resolveAuthorizedMountedWorkspaceId = (
+    principal: AuthPrincipal,
+    requestedWorkspaceId?: string,
+  ): string | null => {
+    const mountedIds = workspaceRegistry.listWorkspaceIds()
+    if (requestedWorkspaceId && requestedWorkspaceId.trim()) {
+      const clean = requestedWorkspaceId.trim()
+      if (!mountedIds.includes(clean)) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Workspace "${clean}" is not mounted.`,
+          { details: { workspaceId: clean } },
+        )
+      }
+      if (!isWorkspaceAllowed(principal, clean)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for workspace "${clean}".`,
+          { details: { workspaceId: clean } },
+        )
+      }
+      return clean
+    }
+    return mountedIds.find((wsId) => isWorkspaceAllowed(principal, wsId)) ?? null
+  }
+
+  app.get("/v1/cases/models", async (c) => {
     try {
-      authenticate(c, authManager)
+      const principal = authenticate(c, authManager)
+      const requestedWsId = c.req.query("workspaceId")?.trim() || undefined
+      const mountedWsId = resolveAuthorizedMountedWorkspaceId(
+        principal,
+        requestedWsId,
+      )
+      if (mountedWsId) {
+        const mounted = workspaceRegistry.getMountedWorkspace(mountedWsId)
+        if (mounted.store.getWorkspaceInfo().sqlite.schemaUserVersion >= 12) {
+          const config = mounted.store.getAiModelConfig()
+          const inspected = await aiRuntimeCoordinator.inspectModels({
+            workspaceId: mountedWsId,
+            config,
+            includeDisabled: true,
+          })
+          return c.json(
+            {
+              ok: true,
+              data: {
+                config: {
+                  ...config,
+                  task: config.defaultModelId,
+                  atlasDirConfigured: false,
+                  weightsDirConfigured: false,
+                },
+                runtime: inspected.runtime,
+                backends: inspected.backends,
+                providers: inspected.providers,
+                models: inspected.models,
+              },
+            },
+            200,
+          )
+        }
+      }
       if (!caseRunner.enabled) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
       }
@@ -4960,12 +5078,96 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/cases/models/config", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertUnscopedAiRoutePrincipal(principal, "modify AI model configuration")
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const patch = (await c.req.json().catch(() => ({}))) as Record<string, unknown>
+      const requestedWsId =
+        typeof patch.workspaceId === "string" && patch.workspaceId.trim()
+          ? patch.workspaceId.trim()
+          : undefined
+      const mountedWsId = resolveAuthorizedMountedWorkspaceId(
+        principal,
+        requestedWsId,
+      )
+      if (mountedWsId) {
+        const mounted = workspaceRegistry.getMountedWorkspace(mountedWsId)
+        if (mounted.store.getWorkspaceInfo().sqlite.schemaUserVersion >= 12) {
+          const config = mounted.store.upsertAiModelConfig({
+            ...(typeof patch.defaultModelId === "string"
+              ? { defaultModelId: patch.defaultModelId }
+              : typeof patch.task === "string"
+                ? { defaultModelId: patch.task }
+                : {}),
+            ...(typeof patch.backend === "string"
+              ? {
+                  backend: patch.backend as
+                    | "totalsegmentator"
+                    | "heuristic-smoke"
+                    | "http"
+                    | "external-cli"
+                    | "interactive-prompt",
+                }
+              : {}),
+            ...(typeof patch.device === "string"
+              ? { device: patch.device as "auto" | "gpu" | "cpu" }
+              : {}),
+            ...(typeof patch.gpuConcurrencyLimit === "number"
+              ? { gpuConcurrencyLimit: patch.gpuConcurrencyLimit }
+              : {}),
+            ...(typeof patch.autoReconstruct3d === "boolean"
+              ? { autoReconstruct3d: patch.autoReconstruct3d }
+              : {}),
+            ...(typeof patch.modelEndpoint === "string"
+              ? { modelEndpoint: patch.modelEndpoint }
+              : {}),
+            ...(patch.modelPresets && typeof patch.modelPresets === "object"
+              ? {
+                  modelPresets: patch.modelPresets as Record<
+                    string,
+                    { displayName?: string; enabled?: boolean; note?: string } | null
+                  >,
+                }
+              : {}),
+            ...(patch.backendLabels && typeof patch.backendLabels === "object"
+              ? {
+                  backendLabels: patch.backendLabels as Record<string, string | null>,
+                }
+              : {}),
+            updatedBy: principal.actorId,
+          })
+          const inspected = await aiRuntimeCoordinator.inspectModels({
+            workspaceId: mountedWsId,
+            config,
+            includeDisabled: true,
+          })
+          return c.json(
+            {
+              ok: true,
+              data: {
+                config: {
+                  ...config,
+                  task:
+                    typeof patch.task === "string" && patch.task.trim()
+                      ? patch.task.trim()
+                      : config.defaultModelId,
+                  atlasDirConfigured: false,
+                  weightsDirConfigured: false,
+                },
+                runtime: inspected.runtime,
+                backends: inspected.backends,
+                providers: inspected.providers,
+                models: inspected.models,
+              },
+            },
+            200,
+          )
+        }
+      }
       if (!caseRunner.enabled) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
       }
-      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
-      const patch = (await c.req.json().catch(() => ({}))) as Record<string, unknown>
-      return c.json({ ok: true, data: caseRunner.saveModelConfig(patch) }, 200)
+      const updated = caseRunner.saveModelConfig(patch)
+      return c.json({ ok: true, data: updated }, 200)
     } catch (err) {
       return respondError(c, err)
     }
@@ -4974,10 +5176,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/cases/models/download", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertUnscopedAiRoutePrincipal(principal, "download AI model weights")
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       if (!caseRunner.enabled) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
       }
-      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       const body = (await c.req.json().catch(() => ({}))) as { modelId?: unknown }
       if (typeof body.modelId !== "string" || !body.modelId.trim()) {
         throw new CoreStoreError("INVALID_ARGUMENT", "modelId is required.")
@@ -4992,10 +5195,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/cases/models/install-runtime", (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertUnscopedAiRoutePrincipal(principal, "install AI runtime packages")
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       if (!caseRunner.enabled) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
       }
-      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       const job = caseRunner.installAiRuntime()
       return c.json({ ok: true, data: job }, 202)
     } catch (err) {
@@ -5006,24 +5210,12 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/cases/models/segment", async (c) => {
     try {
       const principal = authenticate(c, authManager)
-      if (!caseRunner.enabled) {
-        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
-      }
-      if (
-        (typeof principal.commentGrantId === "string" &&
-          principal.commentGrantId.trim().length > 0) ||
-        Array.isArray(principal.allowedSegments) ||
-        principal.actorId.startsWith("uv-study-segment-")
-      ) {
-        throw new AuthError(
-          403,
-          "PERMISSION_DENIED",
-          `Principal "${principal.actorId}" is scoped and cannot launch full-project AI segmentation.`,
-          { details: { reason: "SCOPED_PRINCIPAL_FORBIDDEN" } },
-        )
-      }
+      assertUnscopedAiRoutePrincipal(principal, "launch full-project AI segmentation")
       for (const perm of STUDY_SEGMENTATION_CHILD_PERMISSIONS) {
         assertGlobalPermission(principal, perm)
+      }
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
       }
 
       const body = (await c.req.json().catch(() => ({}))) as {
@@ -5774,14 +5966,16 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     viewSessionRegistry,
     casePackageManager,
     casePackageInstantiator,
+    aiRuntimeCoordinator,
     async close() {
-      await casePackageManager.close()
-      caseRunner.close()
       for (const cleanup of [...activeSseCleanups]) {
         cleanup()
       }
       activeSseCleanups.clear()
       await operationRegistry.close()
+      await aiRuntimeCoordinator.close()
+      await casePackageManager.close()
+      caseRunner.close()
       workspaceRegistry.close()
       await workerManager.close()
     },

@@ -465,21 +465,47 @@ import {
 } from "./comments.js"
 
 import {
+  AiBackendOptionSchema,
+  AiComputeDeviceSchema,
+  AiConfigureModelsInputSchema,
+  AiConfigureModelsOutputSchema,
+  AiDatasetWeightCheckSchema,
+  AiListModelsInputSchema,
+  AiListModelsOutputSchema,
+  AiModelCatalogEntrySchema,
+  AiModelConfigSchema,
+  AiModelPresetPatchSchema,
+  AiModelPresetSchema,
+  AiPrepareWeightsInputSchema,
+  AiPrepareWeightsOutputSchema,
+  AiPromptItemSchema,
+  AiProviderBackendIdSchema,
+  AiProviderDescriptorSchema,
+  AiRunSegmentationInputSchema,
+  AiRunSegmentationOutputSchema,
+  AiRuntimeSummarySchema,
+  AiSegmentationResultModeSchema,
+} from "./ai-models.js"
+import {
   AlgorithmInspectResultInputSchema,
   AlgorithmInspectResultOutputSchema,
   AlgorithmMaskDeltaSummarySchema,
   AlgorithmMaskFormatSchema,
   AlgorithmMeasurementPayloadSchema,
+  AlgorithmPredictionStatusSchema,
   AlgorithmReadRoiInputOutputSchema,
   AlgorithmReadRoiInputSchema,
   AlgorithmResultTypeSchema,
   AlgorithmSubmitMaskPayloadSchema,
+  AlgorithmSubmitMaskSetPayloadSchema,
   AlgorithmSubmitMeasurementPayloadSchema,
   AlgorithmSubmitResultInputSchema,
   AlgorithmSubmitResultOutputSchema,
+  AlgorithmSubmitSegmentEntrySchema,
   AlgorithmSubmitUploadRefSchema,
   CallerDeclaredAlgorithmProvenanceSchema,
   CoreMeasuredAlgorithmProvenanceSchema,
+  CoreMeasuredSegmentSummarySchema,
   DeclaredAlgorithmInputsSchema,
   DeclaredAlgorithmMetadataSchema,
   ExternalAlgorithmProvenanceSchema,
@@ -487,6 +513,11 @@ import {
   WorkerAlgorithmApplyMaskPayloadSchema,
   WorkerAlgorithmApplyMaskRequestSchema,
   WorkerAlgorithmApplyMaskResponseSchema,
+  WorkerAlgorithmApplyMaskSetDataSchema,
+  WorkerAlgorithmApplyMaskSetPayloadSchema,
+  WorkerAlgorithmApplyMaskSetRequestSchema,
+  WorkerAlgorithmApplyMaskSetResponseSchema,
+  WorkerAlgorithmApplyMaskSetSegmentInputSchema,
   WorkerAlgorithmReadRoiDataSchema,
   WorkerAlgorithmReadRoiPayloadSchema,
   WorkerAlgorithmReadRoiRequestSchema,
@@ -694,6 +725,7 @@ import {
   ProjectCaseSetupStatusSchema,
 } from "./case-packages.js"
 
+export * from "./ai-models.js"
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
 export * from "./case-packages.js"
@@ -1524,6 +1556,35 @@ export interface ContractJsonSchemas {
     WorkspaceResumeRecordListData: Record<string, unknown>
     WorkspaceResumeRecordListResponse: Record<string, unknown>
     WorkspaceResumeRecordPutResponse: Record<string, unknown>
+    AlgorithmPredictionStatus: Record<string, unknown>
+    CoreMeasuredSegmentSummary: Record<string, unknown>
+    AlgorithmSubmitSegmentEntry: Record<string, unknown>
+    AlgorithmSubmitMaskSetPayload: Record<string, unknown>
+    WorkerAlgorithmApplyMaskSetSegmentInput: Record<string, unknown>
+    WorkerAlgorithmApplyMaskSetPayload: Record<string, unknown>
+    WorkerAlgorithmApplyMaskSetData: Record<string, unknown>
+    WorkerAlgorithmApplyMaskSetRequest: Record<string, unknown>
+    WorkerAlgorithmApplyMaskSetResponse: Record<string, unknown>
+    AiProviderBackendId: Record<string, unknown>
+    AiComputeDevice: Record<string, unknown>
+    AiSegmentationResultMode: Record<string, unknown>
+    AiPromptItem: Record<string, unknown>
+    AiModelPreset: Record<string, unknown>
+    AiModelPresetPatch: Record<string, unknown>
+    AiModelConfig: Record<string, unknown>
+    AiDatasetWeightCheck: Record<string, unknown>
+    AiModelCatalogEntry: Record<string, unknown>
+    AiBackendOption: Record<string, unknown>
+    AiProviderDescriptor: Record<string, unknown>
+    AiRuntimeSummary: Record<string, unknown>
+    AiListModelsInput: Record<string, unknown>
+    AiListModelsOutput: Record<string, unknown>
+    AiConfigureModelsInput: Record<string, unknown>
+    AiConfigureModelsOutput: Record<string, unknown>
+    AiPrepareWeightsInput: Record<string, unknown>
+    AiPrepareWeightsOutput: Record<string, unknown>
+    AiRunSegmentationInput: Record<string, unknown>
+    AiRunSegmentationOutput: Record<string, unknown>
   }
 }
 
@@ -3572,6 +3633,103 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkspaceResumeRecordPutResponse: z.toJSONSchema(
         WorkspaceResumeRecordPutResponseSchema,
+      ) as Record<string, unknown>,
+      AlgorithmPredictionStatus: z.toJSONSchema(
+        AlgorithmPredictionStatusSchema,
+      ) as Record<string, unknown>,
+      CoreMeasuredSegmentSummary: z.toJSONSchema(
+        CoreMeasuredSegmentSummarySchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitSegmentEntry: z.toJSONSchema(
+        AlgorithmSubmitSegmentEntrySchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitMaskSetPayload: z.toJSONSchema(
+        AlgorithmSubmitMaskSetPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskSetSegmentInput: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskSetSegmentInputSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskSetPayload: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskSetPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskSetData: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskSetDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskSetRequest: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskSetRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskSetResponse: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskSetResponseSchema,
+      ) as Record<string, unknown>,
+      AiProviderBackendId: z.toJSONSchema(
+        AiProviderBackendIdSchema,
+      ) as Record<string, unknown>,
+      AiComputeDevice: z.toJSONSchema(AiComputeDeviceSchema) as Record<
+        string,
+        unknown
+      >,
+      AiSegmentationResultMode: z.toJSONSchema(
+        AiSegmentationResultModeSchema,
+      ) as Record<string, unknown>,
+      AiPromptItem: z.toJSONSchema(AiPromptItemSchema) as Record<
+        string,
+        unknown
+      >,
+      AiModelPreset: z.toJSONSchema(AiModelPresetSchema) as Record<
+        string,
+        unknown
+      >,
+      AiModelPresetPatch: z.toJSONSchema(AiModelPresetPatchSchema) as Record<
+        string,
+        unknown
+      >,
+      AiModelConfig: z.toJSONSchema(AiModelConfigSchema) as Record<
+        string,
+        unknown
+      >,
+      AiDatasetWeightCheck: z.toJSONSchema(
+        AiDatasetWeightCheckSchema,
+      ) as Record<string, unknown>,
+      AiModelCatalogEntry: z.toJSONSchema(AiModelCatalogEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      AiBackendOption: z.toJSONSchema(AiBackendOptionSchema) as Record<
+        string,
+        unknown
+      >,
+      AiProviderDescriptor: z.toJSONSchema(
+        AiProviderDescriptorSchema,
+      ) as Record<string, unknown>,
+      AiRuntimeSummary: z.toJSONSchema(AiRuntimeSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      AiListModelsInput: z.toJSONSchema(AiListModelsInputSchema) as Record<
+        string,
+        unknown
+      >,
+      AiListModelsOutput: z.toJSONSchema(AiListModelsOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      AiConfigureModelsInput: z.toJSONSchema(
+        AiConfigureModelsInputSchema,
+      ) as Record<string, unknown>,
+      AiConfigureModelsOutput: z.toJSONSchema(
+        AiConfigureModelsOutputSchema,
+      ) as Record<string, unknown>,
+      AiPrepareWeightsInput: z.toJSONSchema(
+        AiPrepareWeightsInputSchema,
+      ) as Record<string, unknown>,
+      AiPrepareWeightsOutput: z.toJSONSchema(
+        AiPrepareWeightsOutputSchema,
+      ) as Record<string, unknown>,
+      AiRunSegmentationInput: z.toJSONSchema(
+        AiRunSegmentationInputSchema,
+      ) as Record<string, unknown>,
+      AiRunSegmentationOutput: z.toJSONSchema(
+        AiRunSegmentationOutputSchema,
       ) as Record<string, unknown>,
     },
   }

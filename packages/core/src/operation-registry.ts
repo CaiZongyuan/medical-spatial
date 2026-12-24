@@ -78,6 +78,10 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
+  type AiPlatformRuntimeAdapter,
+  registerBuiltinAiOperations,
+} from "./ai-operations.js"
+import {
   type AlgorithmGatewayWorkerAdapter,
   registerBuiltinAlgorithmOperations,
 } from "./algorithm-operations.js"
@@ -313,6 +317,12 @@ export interface OperationDefinition<
   readonly idempotencyRequired: boolean
   readonly projectScoped?: boolean
   readonly dedupScope?: "project" | "workspace"
+  /**
+   * Set true for orchestrator operations (e.g. `ai.*`) that manage their own isolated concurrency
+   * pool (such as the GPU mutex) and may invoke nested Core operations (e.g. `algorithm.submitResult`)
+   * without deadlocking behind the interactive/spatial WorkerScheduler.
+   */
+  readonly bypassJobScheduler?: boolean
   readonly assertAuthorized?: (ctx: {
     readonly principal: AuthPrincipal
     readonly workspaceId: string
@@ -1333,8 +1343,8 @@ export class OperationRegistry {
     const { definition, store, req, validatedInput, idempotencyKey, inputHash } =
       params
 
-    const projectId = req.projectId
-    if (!projectId) {
+    const projectId = req.projectId ?? null
+    if (definition.projectScoped !== false && !projectId) {
       throw new CoreStoreError(
         "INVALID_ARGUMENT",
         `Async operation "${definition.id}" requires projectId.`,
@@ -1364,7 +1374,7 @@ export class OperationRegistry {
               store,
               principal: req.principal,
               workspaceId: req.workspaceId,
-              projectId,
+              projectId: projectId ?? "",
             })
         : undefined,
     })
@@ -1664,7 +1674,7 @@ export class OperationRegistry {
         : undefined
 
     const runPromise = (
-      this.jobScheduler
+      this.jobScheduler && !definition.bypassJobScheduler
         ? this.jobScheduler.enqueue({
             jobId: job.jobId,
             workspaceId: job.workspaceId,
@@ -2638,6 +2648,7 @@ export function registerDefaultCoreOperations(
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
     researchExecutorAdapter?: ResearchExecutorAdapter
+    aiRuntimeAdapter?: AiPlatformRuntimeAdapter
     viewSessionRegistry?: LiveViewSessionRegistry
     hasLiveUiSession?: (ctx: {
       readonly workspaceId: string
@@ -2836,6 +2847,10 @@ export function registerDefaultCoreOperations(
     now: options?.now,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinAiOperations(registry, {
+    aiRuntimeAdapter: options?.aiRuntimeAdapter,
+    now: options?.now,
   })
   registerBuiltinExportOperations(registry, {
     exportWorkerAdapter:

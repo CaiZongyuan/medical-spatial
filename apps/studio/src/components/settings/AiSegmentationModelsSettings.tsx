@@ -11,10 +11,18 @@ import {
   StarIcon,
   TerminalIcon,
 } from "lucide-react"
+import type {
+  AiBackendOption,
+  AiDatasetWeightCheck,
+  AiListModelsOutput,
+  AiModelPresetPatch,
+  JobStatus,
+} from "@medical-spatial/contracts"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { createStudioClient } from "@/lib/studio-core"
 import type { StudioConnectionConfig } from "@/lib/studio-types"
 import {
   SettingsCard,
@@ -24,11 +32,7 @@ import {
   SettingsSwitch,
 } from "./SettingsLayoutPrimitives"
 
-interface AiModelPresetRecord {
-  displayName?: string
-  enabled?: boolean
-  note?: string
-}
+type AiModelPresetRecord = AiModelPresetPatch
 
 interface AiModelItem {
   readonly id: string
@@ -43,23 +47,26 @@ interface AiModelItem {
   readonly enabled?: boolean
   readonly isDefault?: boolean
   readonly taskId: number
+  readonly requiredDatasets?: readonly AiDatasetWeightCheck[]
+  readonly license?: string
   readonly description: string
   readonly weightsReady: boolean
   readonly runtimeReady: boolean
 }
 
-interface AiBackendItem {
-  readonly id: string
-  readonly label: string
-  readonly defaultLabel: string
+type AiBackendItem = Pick<
+  AiBackendOption,
+  "id" | "label" | "defaultLabel"
+> & {
   readonly customLabel?: string
 }
 
 interface AiModelsPayload {
   readonly config: {
     readonly backend: string
-    readonly task: string
+    readonly task?: string
     readonly device: string
+    readonly gpuConcurrencyLimit?: number
     readonly defaultModelId?: string
     readonly autoReconstruct3d?: boolean
     readonly modelEndpoint: string
@@ -73,6 +80,8 @@ interface AiModelsPayload {
     readonly totalsegmentatorInstalled: boolean
     readonly cudaAvailable?: boolean
     readonly gpuName?: string | null
+    readonly freeVramMb?: number | null
+    readonly totalVramMb?: number | null
     readonly installAiHint: string
   }
   readonly backends?: readonly AiBackendItem[]
@@ -81,8 +90,8 @@ interface AiModelsPayload {
 
 interface AiJobSummary {
   readonly jobId: string
-  readonly kind: "case-script" | "download-model" | "install-runtime"
-  readonly status: "queued" | "running" | "succeeded" | "failed" | "cancelled"
+  readonly kind: "core-weights" | "case-script" | "download-model" | "install-runtime"
+  readonly status: JobStatus
   readonly progress: number
   readonly phase: string
   readonly message: string
@@ -113,9 +122,11 @@ export function AiSegmentationModelsSettings({
   // Editable draft state
   const [backend, setBackend] = React.useState("totalsegmentator")
   const [device, setDevice] = React.useState("auto")
+  const [gpuConcurrencyLimit, setGpuConcurrencyLimit] = React.useState<number>(1)
   const [defaultModelId, setDefaultModelId] = React.useState("liver_vessels")
   const [autoReconstruct3d, setAutoReconstruct3d] = React.useState(true)
   const [modelEndpoint, setModelEndpoint] = React.useState("")
+  const [usingCoreAiOps, setUsingCoreAiOps] = React.useState(false)
   const [presetsDraft, setPresetsDraft] = React.useState<
     Record<string, { displayName: string; enabled: boolean; note: string }>
   >({})
@@ -144,6 +155,11 @@ export function AiSegmentationModelsSettings({
     setData(payload)
     setBackend(payload.config.backend || "totalsegmentator")
     setDevice(payload.config.device || "auto")
+    setGpuConcurrencyLimit(
+      typeof payload.config.gpuConcurrencyLimit === "number"
+        ? Math.max(1, Math.min(4, Math.trunc(payload.config.gpuConcurrencyLimit)))
+        : 1,
+    )
     setDefaultModelId(payload.config.defaultModelId || "liver_vessels")
     setAutoReconstruct3d(payload.config.autoReconstruct3d !== false)
     setModelEndpoint(payload.config.modelEndpoint || "")
@@ -163,10 +179,36 @@ export function AiSegmentationModelsSettings({
     setBackendLabelsDraft(nextBackends)
   }, [])
 
+  const workspaceId = connection.workspaceId?.trim() || ""
+  const sdkClient = React.useMemo(
+    () => (workspaceId ? createStudioClient({ ...connection, workspaceId }, fetchFn) : null),
+    [connection, workspaceId, fetchFn],
+  )
+
   const loadModels = React.useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
+      // Prefer authoritative Core `ai.listModels` when workspaceId is configured
+      if (workspaceId) {
+        const coreRes = await fetchFn(`${baseUrl}/v1/operations/ai.listModels`, {
+          method: "POST",
+          headers: buildHeaders(true),
+          body: JSON.stringify({ workspaceId, input: { includeDisabled: true } }),
+        })
+        if (coreRes.ok) {
+          const coreBody = (await coreRes.json()) as {
+            ok?: boolean
+            data?: AiListModelsOutput
+          }
+          if (coreBody.ok && coreBody.data) {
+            setUsingCoreAiOps(true)
+            hydrateDraft(coreBody.data)
+            return
+          }
+        }
+      }
+
       const res = await fetchFn(`${baseUrl}/v1/cases/models`, {
         headers: buildHeaders(),
       })
@@ -176,6 +218,7 @@ export function AiSegmentationModelsSettings({
       }
       const body = (await res.json()) as { ok?: boolean; data?: AiModelsPayload }
       if (body.ok && body.data) {
+        setUsingCoreAiOps(false)
         hydrateDraft(body.data)
       }
     } catch (err) {
@@ -183,23 +226,144 @@ export function AiSegmentationModelsSettings({
     } finally {
       setLoading(false)
     }
-  }, [baseUrl, buildHeaders, fetchFn, hydrateDraft])
+  }, [baseUrl, buildHeaders, fetchFn, hydrateDraft, workspaceId])
 
   React.useEffect(() => {
     void loadModels()
   }, [loadModels])
 
-  // Poll active background install/download job
+  // Subscribe to Core SSE `/v1/events` for Core `ai.prepareWeights` jobs (zero blind polling!),
+  // keeping legacy polling strictly for non-Core `install-runtime` / fallback case jobs.
+  const activeJobId = activeJob?.jobId ?? null
+  const activeJobKind = activeJob?.kind ?? null
+  const activeJobRunning = Boolean(
+    activeJob &&
+      (activeJob.status === "queued" ||
+        activeJob.status === "running" ||
+        activeJob.status === "validating" ||
+        activeJob.status === "cancelling"),
+  )
+
   React.useEffect(() => {
-    if (!activeJob || (activeJob.status !== "queued" && activeJob.status !== "running")) {
+    if (!activeJobId || !activeJobKind || !activeJobRunning) {
       return
     }
+
+    if (activeJobKind === "core-weights" && sdkClient && workspaceId) {
+      const ac = new AbortController()
+      let finalized = false
+      let lastSeq = 0
+
+      const reconcile = async () => {
+        if (finalized || ac.signal.aborted) return
+        try {
+          const latest = await sdkClient.getJob(activeJobId, {
+            workspaceId,
+            signal: ac.signal,
+          })
+          if (ac.signal.aborted) return
+          setActiveJob((prev) => ({
+            jobId: latest.jobId,
+            kind: "core-weights",
+            status: latest.status,
+            progress:
+              latest.status === "succeeded"
+                ? 100
+                : (latest.progress?.percent ?? prev?.progress ?? 0),
+            phase: latest.progress?.phase ?? latest.status,
+            message:
+              latest.progress?.message ??
+              (latest.status === "succeeded"
+                ? "权重校验与下载完成"
+                : latest.error?.message ?? latest.status),
+            logs: prev?.logs ?? [],
+            error: latest.error?.message ?? null,
+          }))
+          if (
+            latest.status === "succeeded" ||
+            latest.status === "failed" ||
+            latest.status === "cancelled"
+          ) {
+            finalized = true
+            if (latest.status === "succeeded") {
+              await loadModels()
+            }
+          }
+        } catch {
+          // ignore transient reconcile error
+        }
+      }
+
+      void (async () => {
+        try {
+          for await (const msg of sdkClient.subscribeEvents({
+            workspaceId,
+            ...(lastSeq > 0 ? { afterSeq: lastSeq } : {}),
+            follow: true,
+            reconnect: false,
+            signal: ac.signal,
+          })) {
+            if (ac.signal.aborted || finalized) break
+            if (msg.kind !== "event") continue
+            const evt = msg.event
+            if (typeof evt.sequence === "number" && evt.sequence > lastSeq) {
+              lastSeq = evt.sequence
+            }
+            const evtJobId =
+              evt.jobId ??
+              (typeof evt.payload.jobId === "string" ? evt.payload.jobId : null)
+            if (evtJobId !== activeJobId) continue
+            if (
+              evt.eventType === "job.succeeded" ||
+              evt.eventType === "job.failed" ||
+              evt.eventType === "job.cancelled"
+            ) {
+              await reconcile()
+              break
+            }
+            const prog = evt.payload.progress as
+              | { percent?: number; phase?: string; message?: string }
+              | undefined
+            setActiveJob((prev) =>
+              prev && prev.jobId === activeJobId
+                ? {
+                    ...prev,
+                    status:
+                      evt.eventType === "job.cancelling"
+                        ? "cancelling"
+                        : evt.eventType === "job.validating"
+                          ? "validating"
+                          : "running",
+                    progress:
+                      typeof prog?.percent === "number"
+                        ? Math.max(prev.progress, prog.percent)
+                        : prev.progress,
+                    phase: prog?.phase ?? prev.phase,
+                    message: prog?.message ?? prev.message,
+                  }
+                : prev,
+            )
+          }
+        } catch {
+          // reconcile below
+        } finally {
+          if (!finalized && !ac.signal.aborted) {
+            await reconcile()
+          }
+        }
+      })()
+
+      return () => {
+        ac.abort()
+      }
+    }
+
     let cancelled = false
     const timer = window.setInterval(() => {
       void (async () => {
         try {
           const res = await fetchFn(
-            `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}`,
+            `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJobId)}`,
             { headers: buildHeaders() },
           )
           if (!res.ok || cancelled) return
@@ -228,7 +392,7 @@ export function AiSegmentationModelsSettings({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [activeJob?.jobId, activeJob?.status, baseUrl, buildHeaders, fetchFn, loadModels])
+  }, [activeJobId, activeJobKind, activeJobRunning, baseUrl, buildHeaders, fetchFn, loadModels, sdkClient, workspaceId])
 
   React.useEffect(() => {
     if (logPreRef.current) {
@@ -253,6 +417,37 @@ export function AiSegmentationModelsSettings({
       for (const [bid, lbl] of Object.entries(backendLabelsDraft)) {
         backendLabels[bid] = lbl.trim()
       }
+      if (usingCoreAiOps && workspaceId) {
+        const res = await fetchFn(`${baseUrl}/v1/operations/ai.configureModels`, {
+          method: "POST",
+          headers: buildHeaders(true),
+          body: JSON.stringify({
+            workspaceId,
+            idempotencyKey: `studio-settings-ai-cfg-${Date.now()}`,
+            input: {
+              backend,
+              device,
+              gpuConcurrencyLimit,
+              defaultModelId,
+              autoReconstruct3d,
+              modelEndpoint,
+              modelPresets,
+              backendLabels,
+            },
+          }),
+        })
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean
+          error?: { message?: string }
+        }
+        if (!res.ok || !body.ok) {
+          throw new Error(body.error?.message || `保存模型预设失败 (HTTP ${res.status})`)
+        }
+        await loadModels()
+        setSavedNotice("模型预设已写入 Core SQLite，阅片页与右侧 AI 助手立即同步生效。")
+        return
+      }
+
       const res = await fetchFn(`${baseUrl}/v1/cases/models/config`, {
         method: "POST",
         headers: buildHeaders(true),
@@ -283,9 +478,43 @@ export function AiSegmentationModelsSettings({
     }
   }
 
-  const handleDownloadWeights = async (modelId: string) => {
+  const handleDownloadWeights = async (modelId: string, verifyOnly = false) => {
     setError(null)
     try {
+      if (usingCoreAiOps && workspaceId) {
+        const res = await fetchFn(`${baseUrl}/v1/operations/ai.prepareWeights`, {
+          method: "POST",
+          headers: buildHeaders(true),
+          body: JSON.stringify({
+            workspaceId,
+            idempotencyKey: `studio-settings-weights-${modelId}-${verifyOnly ? "verify" : "dl"}-${Date.now()}`,
+            input: { modelId, verifyOnly },
+          }),
+        })
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean
+          jobId?: string
+          status?: AiJobSummary["status"]
+          error?: { message?: string }
+        }
+        if (!res.ok || !body.ok || !body.jobId) {
+          throw new Error(body.error?.message || `触发 Core 权重准备失败 (HTTP ${res.status})`)
+        }
+        setActiveJob({
+          jobId: body.jobId,
+          kind: "core-weights",
+          status: body.status ?? "queued",
+          progress: 10,
+          phase: "weights",
+          message: verifyOnly
+            ? `正在校验 ${modelId} 权重 SHA-256…`
+            : `正在下载并校验 ${modelId} 权重…`,
+          logs: [],
+          error: null,
+        })
+        return
+      }
+
       const res = await fetchFn(`${baseUrl}/v1/cases/models/download`, {
         method: "POST",
         headers: buildHeaders(true),
@@ -329,6 +558,14 @@ export function AiSegmentationModelsSettings({
   const handleCancelJob = async () => {
     if (!activeJob) return
     try {
+      if (activeJob.kind === "core-weights" && workspaceId) {
+        await fetchFn(
+          `${baseUrl}/v1/jobs/${encodeURIComponent(activeJob.jobId)}/cancel?workspaceId=${encodeURIComponent(workspaceId)}`,
+          { method: "POST", headers: buildHeaders() },
+        )
+        setActiveJob((prev) => (prev ? { ...prev, status: "cancelling" } : null))
+        return
+      }
       const res = await fetchFn(
         `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}/cancel`,
         { method: "POST", headers: buildHeaders() },
@@ -340,7 +577,11 @@ export function AiSegmentationModelsSettings({
     }
   }
 
-  const jobRunning = activeJob?.status === "queued" || activeJob?.status === "running"
+  const jobRunning =
+    activeJob?.status === "queued" ||
+    activeJob?.status === "running" ||
+    activeJob?.status === "validating" ||
+    activeJob?.status === "cancelling"
 
   return (
     <div className="flex flex-col gap-7" data-testid="settings-ai-segmentation-panel">
@@ -537,8 +778,18 @@ export function AiSegmentationModelsSettings({
                           </Badge>
                         ) : null}
                         <Badge variant="secondary" className="font-mono text-[10px]">
-                          {m.id} · Task {m.taskId}
+                          {m.id} · Dataset {m.taskId}
                         </Badge>
+                        {m.license ? (
+                          <Badge variant="outline" className="text-[10px]">
+                            {m.license}
+                          </Badge>
+                        ) : null}
+                        {m.requiredDatasets && m.requiredDatasets.length > 1 ? (
+                          <Badge variant="outline" className="font-mono text-[9.5px]">
+                            组合权重: {m.requiredDatasets.map((d) => `${d.taskId}${d.ready ? "✓" : "○"}`).join("+")}
+                          </Badge>
+                        ) : null}
                         {isDef ? (
                           <Badge variant="default" className="gap-1 text-[10px]">
                             <StarIcon className="size-2.5 fill-current" />
@@ -555,20 +806,34 @@ export function AiSegmentationModelsSettings({
 
                     <div className="flex shrink-0 items-center gap-2">
                       {m.weightsReady ? (
-                        <Badge
-                          variant="outline"
-                          className="border-emerald-500/40 bg-emerald-500/10 text-[10.5px] text-emerald-700 dark:text-emerald-300"
-                        >
-                          <CheckCircle2Icon className="mr-1 size-3" />
-                          权重已就绪
-                        </Badge>
+                        <div className="flex items-center gap-1.5">
+                          <Badge
+                            variant="outline"
+                            className="border-emerald-500/40 bg-emerald-500/10 text-[10.5px] text-emerald-700 dark:text-emerald-300"
+                          >
+                            <CheckCircle2Icon className="mr-1 size-3" />
+                            权重已就绪
+                          </Badge>
+                          {usingCoreAiOps ? (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={jobRunning}
+                              data-testid={`settings-ai-verify-weights-${m.id}`}
+                              onClick={() => void handleDownloadWeights(m.id, true)}
+                            >
+                              校验 SHA-256
+                            </Button>
+                          ) : null}
+                        </div>
                       ) : (
                         <Button
                           type="button"
                           size="xs"
                           variant="outline"
                           disabled={jobRunning}
-                          onClick={() => void handleDownloadWeights(m.id)}
+                          onClick={() => void handleDownloadWeights(m.id, false)}
                         >
                           <DownloadIcon className="mr-1 size-3" />
                           预下载权重
@@ -753,6 +1018,22 @@ export function AiSegmentationModelsSettings({
                 <option value="auto">auto（优先 CUDA GPU）</option>
                 <option value="gpu">gpu (CUDA)</option>
                 <option value="cpu">cpu</option>
+              </select>
+            </SettingsRow>
+            <SettingsRow
+              label="GPU 推理并发上限"
+              description="与 2D 交互池隔离；默认单槽互斥 (1) 防止大体积 3D 推理同时挤爆显存。"
+            >
+              <select
+                value={String(gpuConcurrencyLimit)}
+                onChange={(e) => setGpuConcurrencyLimit(Number(e.target.value))}
+                data-testid="settings-ai-gpu-concurrency-select"
+                className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground"
+              >
+                <option value="1">1 槽位（推荐 · 防显存 OOM）</option>
+                <option value="2">2 槽位</option>
+                <option value="3">3 槽位</option>
+                <option value="4">4 槽位</option>
               </select>
             </SettingsRow>
             <SettingsRow

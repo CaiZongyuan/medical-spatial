@@ -1,108 +1,71 @@
 /**
- * Calm, focused Local AI Auto-Segmentation Sheet (replaces the cluttered AI sidebar tab).
+ * Core-Governed Specialized Medical AI Segmentation Sheet (Phase 2 / B5).
  *
- * Opened on demand from the unified Study Header's `AI 分割` pill, the Inspector
- * `图层` empty state, or Agent `/segment`. Runs local `uv` / TotalSegmentator /
- * heuristic-smoke / HTTP inference directly on the active study volume via
- * `POST /v1/cases/models/segment` and refreshes the study cleanly on completion.
+ * Strictly simple, zero permanent sidebar footprint, opened on demand from the Study Header
+ * `AI 分割` pill, empty-prediction banner (`尝试 591 病灶模型`), or Inspector `图层` empty state.
+ *
+ * Uses authoritative Core operations (`ai.listModels`, `ai.prepareWeights`, `ai.runSegmentation`)
+ * + Core SSE `/v1/events` 5-stage progress (zero blind 850ms polling for Core jobs) + automatic
+ * reconnect to in-flight Core jobs after refresh + explicit human governance buttons
+ * (`采用到草稿精修` & `提交人工审核`).
  */
 import * as React from "react"
 import {
+  AlertTriangleIcon,
   CheckCircle2Icon,
   CpuIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  FileEditIcon,
   PlayIcon,
   RefreshCwIcon,
+  SendIcon,
   SettingsIcon,
+  ShieldCheckIcon,
   SquareIcon,
   UploadIcon,
   XIcon,
 } from "lucide-react"
+import {
+  type AiListModelsOutput,
+  type AiModelCatalogEntry,
+  type AiProviderBackendId,
+  type AiRunSegmentationOutput,
+  AiRunSegmentationOutputSchema,
+  type AlgorithmPredictionStatus,
+  type ArtifactRef,
+} from "@medical-spatial/contracts"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import {
+  AI_JOB_STAGES,
+  mapAiJobPhaseToStageIndex,
+  recommendAiModelForStudy,
+} from "@/lib/studio-ai-comparison"
+import { createStudioClient, formatArtifactRef } from "@/lib/studio-core"
 import type { StudioConnectionConfig, StudioStudyItem } from "@/lib/studio-types"
-
-interface LocalAiModelSpec {
-  readonly id: string
-  readonly category?: "liver" | "thorax" | "abdomen" | string
-  readonly organLabel?: string
-  readonly modality?: string
-  readonly label: string
-  readonly displayName?: string
-  readonly defaultLabel?: string
-  readonly enabled?: boolean
-  readonly isDefault?: boolean
-  readonly taskId: number
-  readonly description: string
-  readonly outputs?: readonly string[]
-  readonly weightsReady: boolean
-  readonly runtimeReady: boolean
-}
-
-interface LocalAiBackendSpec {
-  readonly id: string
-  readonly label: string
-  readonly defaultLabel?: string
-}
-
-interface LocalAiModelsResponse {
-  readonly config: {
-    readonly backend: string
-    readonly task: string
-    readonly device: string
-    readonly defaultModelId?: string
-    readonly autoReconstruct3d?: boolean
-  }
-  readonly runtime: {
-    readonly torchInstalled: boolean
-    readonly totalsegmentatorInstalled: boolean
-    readonly cudaAvailable?: boolean
-    readonly gpuName?: string | null
-    readonly installAiHint: string
-  }
-  readonly backends?: readonly LocalAiBackendSpec[]
-  readonly models: readonly LocalAiModelSpec[]
-}
-
-type ModelCategoryFilter = "all" | "liver" | "thorax" | "abdomen"
-
-function inferRecommendedModelForStudy(studyName: string): {
-  category: ModelCategoryFilter
-  modelId: string
-  reason: string
-} {
-  const lower = studyName.toLowerCase()
-  if (/lung|nsclc|thorax|chest|nodule|肺|胸/.test(lower)) {
-    return {
-      category: "thorax",
-      modelId: "lung_nodules",
-      reason: "检测到胸部/肺部 CT，已自动推荐肺结节检测模型",
-    }
-  }
-  if (/abdomen|spleen|kidney|pancreas|whole|body|多器官|全身/.test(lower)) {
-    return {
-      category: "abdomen",
-      modelId: "total_fast",
-      reason: "检测到胸腹多器官 CT，已自动推荐多脏器快速分割模型",
-    }
-  }
-  return {
-    category: "liver",
-    modelId: "liver_vessels",
-    reason: "默认推荐肝脏血管 + 病灶肿瘤分割模型",
-  }
-}
 
 export interface LocalAiActiveJobSummary {
   readonly jobId: string
-  readonly kind: "case-script" | "download-model" | "install-runtime"
-  readonly status: "queued" | "running" | "succeeded" | "failed" | "cancelled"
+  readonly kind: "core-segmentation" | "core-weights" | "case-script" | "download-model" | "install-runtime"
+  readonly status: "queued" | "running" | "validating" | "cancelling" | "succeeded" | "failed" | "cancelled"
   readonly progress: number
   readonly phase: string
   readonly message: string
   readonly logs: readonly string[]
   readonly error: string | null
+  readonly errorCode?: string | null
+  readonly result?: AiRunSegmentationOutput | null
+}
+
+export interface AiRunCompletedOutcome {
+  readonly segmentationRef: ArtifactRef
+  readonly modelId: string
+  readonly displayName: string
+  readonly predictionStatus: AlgorithmPredictionStatus
+  readonly segmentCount: number
+  readonly nonEmptySegmentCount: number
+  readonly emptySegmentCount: number
 }
 
 export interface LocalAiSegmentationSheetProps {
@@ -113,11 +76,80 @@ export interface LocalAiSegmentationSheetProps {
   readonly connection?: StudioConnectionConfig
   readonly fetchImpl?: typeof globalThis.fetch
   readonly readOnly: boolean
+  readonly initialModelId?: string | null
   readonly onJobStateChange?: (job: LocalAiActiveJobSummary | null) => void
-  readonly onSegmentationCompleted: () => Promise<void>
+  readonly onSegmentationCompleted: (
+    outcome?: AiRunCompletedOutcome,
+  ) => Promise<void>
+  readonly onAdoptCandidateToDraft?: (
+    segmentationRef: ArtifactRef,
+    modelLabel: string,
+  ) => Promise<void>
+  readonly onSubmitCandidateForReview?: (
+    segmentationRef: ArtifactRef,
+    modelLabel: string,
+  ) => Promise<void>
   readonly onOpenImportSeg: () => void
   readonly onNavigateCases?: () => void
   readonly onOpenAiModelsSettings?: () => void
+}
+
+type ModelCategoryFilter = "all" | "liver" | "thorax" | "abdomen"
+
+function formatVramGb(mb: number | null): string {
+  if (mb === null || !Number.isFinite(mb)) return "—"
+  return `${(mb / 1024).toFixed(1)} GB`
+}
+
+function isJobActiveStatus(status: LocalAiActiveJobSummary["status"]): boolean {
+  return (
+    status === "queued" ||
+    status === "running" ||
+    status === "validating" ||
+    status === "cancelling"
+  )
+}
+
+const JOB_STATUS_RANK: Readonly<Record<LocalAiActiveJobSummary["status"], number>> = {
+  queued: 0,
+  running: 1,
+  validating: 2,
+  cancelling: 3,
+  succeeded: 4,
+  failed: 4,
+  cancelled: 4,
+}
+
+function mergeMonotonicJobStatus(
+  prev: LocalAiActiveJobSummary["status"],
+  incoming: LocalAiActiveJobSummary["status"] | undefined,
+): LocalAiActiveJobSummary["status"] {
+  if (!incoming) return prev
+  return JOB_STATUS_RANK[incoming] >= JOB_STATUS_RANK[prev] ? incoming : prev
+}
+
+function mapEventTypeToStatus(
+  eventType: string,
+): LocalAiActiveJobSummary["status"] | undefined {
+  switch (eventType) {
+    case "job.queued":
+      return "queued"
+    case "job.started":
+    case "job.progress":
+      return "running"
+    case "job.validating":
+      return "validating"
+    case "job.cancelling":
+      return "cancelling"
+    case "job.succeeded":
+      return "succeeded"
+    case "job.failed":
+      return "failed"
+    case "job.cancelled":
+      return "cancelled"
+    default:
+      return undefined
+  }
 }
 
 export function LocalAiSegmentationSheet({
@@ -128,175 +160,353 @@ export function LocalAiSegmentationSheet({
   connection,
   fetchImpl,
   readOnly,
+  initialModelId = null,
   onJobStateChange,
   onSegmentationCompleted,
+  onAdoptCandidateToDraft,
+  onSubmitCandidateForReview,
   onOpenImportSeg,
   onNavigateCases,
   onOpenAiModelsSettings,
 }: LocalAiSegmentationSheetProps) {
   const fetchFn = fetchImpl ?? globalThis.fetch
-  const recommended = React.useMemo(
-    () => inferRecommendedModelForStudy(study.name),
-    [study.name],
+  const recommended = React.useMemo(() => recommendAiModelForStudy(study), [study])
+
+  const client = React.useMemo(
+    () =>
+      connection
+        ? createStudioClient({ ...connection, workspaceId }, fetchFn)
+        : null,
+    [connection, workspaceId, fetchFn],
   )
-  const [modelsData, setModelsData] = React.useState<LocalAiModelsResponse | null>(null)
+
+  const [modelsData, setModelsData] = React.useState<AiListModelsOutput | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const [categoryFilter, setCategoryFilter] = React.useState<ModelCategoryFilter>("all")
-  const [selectedModelId, setSelectedModelId] = React.useState<string>(recommended.modelId)
-  const [backend, setBackend] = React.useState<"totalsegmentator" | "heuristic-smoke" | "http">(
-    "totalsegmentator",
+  const [selectedModelId, setSelectedModelId] = React.useState<string>(
+    initialModelId || recommended.modelId,
   )
+  const [backend, setBackend] = React.useState<AiProviderBackendId>("totalsegmentator")
   const [device, setDevice] = React.useState<"auto" | "gpu" | "cpu">("auto")
-  const [autoReconstruct3d, setAutoReconstruct3d] = React.useState(true)
+  const [fallbackToCpu, setFallbackToCpu] = React.useState(true)
+  const [autoReconstruct3d, setAutoReconstruct3d] = React.useState(false)
   const [activeJob, setActiveJob] = React.useState<LocalAiActiveJobSummary | null>(null)
+  const [completedOutcome, setCompletedOutcome] =
+    React.useState<AiRunCompletedOutcome | null>(null)
+  const [governanceBusy, setGovernanceBusy] = React.useState<"draft" | "review" | null>(
+    null,
+  )
+  const [governanceNotice, setGovernanceNotice] = React.useState<string | null>(null)
 
   React.useEffect(() => {
     if (open) {
-      setSelectedModelId(recommended.modelId)
+      setSelectedModelId(initialModelId || recommended.modelId)
+      setGovernanceNotice(null)
     }
-  }, [open, recommended.modelId])
+  }, [open, initialModelId, recommended.modelId])
 
-  const buildHeaders = React.useCallback(
-    (json = false): Record<string, string> => {
-      const headers: Record<string, string> = { Accept: "application/json" }
-      if (json) headers["Content-Type"] = "application/json"
-      if (connection?.sessionToken) {
-        headers["X-MS-Session"] = connection.sessionToken
-      } else if (connection?.token) {
-        headers["Authorization"] = `Bearer ${connection.token}`
+  const onSegmentationCompletedRef = React.useRef(onSegmentationCompleted)
+  onSegmentationCompletedRef.current = onSegmentationCompleted
+
+  const reconnectActiveJob = React.useCallback(async () => {
+    if (!client) return
+    try {
+      const wsInspect = await client.workspaceInspect({
+        workspaceId,
+        includeJobs: true,
+      })
+      const runningAiJob = wsInspect.activeJobs.find(
+        (j) =>
+          (j.operationId === "ai.runSegmentation" &&
+            j.projectId === study.projectId) ||
+          j.operationId === "ai.prepareWeights",
+      )
+      if (runningAiJob) {
+        setActiveJob((prev) => {
+          if (prev && prev.jobId === runningAiJob.jobId) {
+            return {
+              ...prev,
+              status: mergeMonotonicJobStatus(prev.status, runningAiJob.status),
+              progress: Math.max(
+                prev.progress,
+                runningAiJob.progress?.percent ?? prev.progress,
+              ),
+              phase: runningAiJob.progress?.phase ?? prev.phase,
+              message: runningAiJob.progress?.message ?? prev.message,
+            }
+          }
+          return {
+            jobId: runningAiJob.jobId,
+            kind:
+              runningAiJob.operationId === "ai.prepareWeights"
+                ? "core-weights"
+                : "core-segmentation",
+            status: runningAiJob.status,
+            progress: runningAiJob.progress?.percent ?? 10,
+            phase: runningAiJob.progress?.phase ?? runningAiJob.status,
+            message:
+              runningAiJob.progress?.message ?? "已自动续接后台 AI 任务…",
+            logs: [],
+            error: runningAiJob.error?.message ?? null,
+            errorCode: runningAiJob.error?.code ?? null,
+          }
+        })
       }
-      return headers
-    },
-    [connection?.sessionToken, connection?.token],
-  )
+    } catch {
+      // Non-fatal if workspaceInspect isn't available to a scoped principal
+    }
+  }, [client, workspaceId, study.projectId])
 
-  const loadModels = React.useCallback(async () => {
-    if (!connection) return
+  const loadModelsAndReconnect = React.useCallback(async () => {
+    if (!client) return
     setLoading(true)
     setError(null)
     try {
-      const base = connection.baseUrl.replace(/\/+$/, "")
-      const res = await fetchFn(`${base}/v1/cases/models`, { headers: buildHeaders() })
-      if (!res.ok) {
-        setModelsData(null)
-        return
-      }
-      const body = (await res.json().catch(() => ({}))) as {
-        ok?: boolean
-        data?: Partial<LocalAiModelsResponse>
-      }
-      if (
-        body.ok &&
-        body.data?.config &&
-        body.data.runtime &&
-        Array.isArray(body.data.models)
-      ) {
-        const payload = body.data as LocalAiModelsResponse
-        setModelsData(payload)
-        setBackend(
-          payload.runtime.totalsegmentatorInstalled
-            ? (payload.config.backend === "http" ? "http" : "totalsegmentator")
+      const listed = await client.ai.listModels({
+        workspaceId,
+        includeDisabled: true,
+      })
+      setModelsData(listed)
+
+      setBackend(
+        listed.runtime.totalsegmentatorInstalled
+          ? listed.config.backend
+          : listed.config.backend === "http"
+            ? "http"
             : "heuristic-smoke",
-        )
-        if (
-          payload.config.device === "auto" ||
-          payload.config.device === "gpu" ||
-          payload.config.device === "cpu"
-        ) {
-          setDevice(payload.config.device)
-        }
-        if (typeof payload.config.autoReconstruct3d === "boolean") {
-          setAutoReconstruct3d(payload.config.autoReconstruct3d)
-        }
-        const enabledModels = payload.models.filter((m) => m.enabled !== false)
-        const preferred =
-          (recommended.category === "thorax" &&
-            enabledModels.find((m) => m.id === recommended.modelId)?.id) ||
-          (payload.config.defaultModelId &&
-            enabledModels.find((m) => m.id === payload.config.defaultModelId)?.id) ||
-          enabledModels.find((m) => m.id === recommended.modelId)?.id ||
-          enabledModels[0]?.id
-        if (preferred) {
-          setSelectedModelId(preferred)
-        }
+      )
+      setDevice(listed.config.device)
+      setAutoReconstruct3d(listed.config.autoReconstruct3d)
+
+      const enabledModels = listed.models.filter((m) => m.enabled)
+      const preferred =
+        (initialModelId && enabledModels.find((m) => m.id === initialModelId)?.id) ||
+        (recommended.category === "thorax" &&
+          enabledModels.find((m) => m.id === recommended.modelId)?.id) ||
+        enabledModels.find((m) => m.id === recommended.modelId)?.id ||
+        enabledModels.find((m) => m.id === listed.config.defaultModelId)?.id ||
+        enabledModels[0]?.id
+      if (preferred) {
+        setSelectedModelId(preferred)
       }
+
+      // Reconnect seamlessly to any in-flight Core AI job after browser refresh!
+      await reconnectActiveJob()
     } catch (err) {
-      setError(err instanceof Error ? err.message : "无法读取本机 AI 分割模型目录")
+      setError(
+        err instanceof Error ? err.message : "无法加载 Core AI 模型目录",
+      )
     } finally {
       setLoading(false)
     }
-  }, [buildHeaders, connection?.baseUrl, fetchFn])
+  }, [
+    client,
+    workspaceId,
+    initialModelId,
+    recommended.category,
+    recommended.modelId,
+    reconnectActiveJob,
+  ])
+
+  const loadModelsRef = React.useRef(loadModelsAndReconnect)
+  loadModelsRef.current = loadModelsAndReconnect
+
+  // Reconnect active Core AI job on study mount/refresh even when sheet is closed (restores topbar pill!)
+  React.useEffect(() => {
+    void reconnectActiveJob()
+  }, [reconnectActiveJob])
 
   React.useEffect(() => {
     if (open) {
-      void loadModels()
+      void loadModelsAndReconnect()
     }
-  }, [open, loadModels])
+  }, [open, loadModelsAndReconnect])
 
   React.useEffect(() => {
     onJobStateChange?.(activeJob)
   }, [activeJob, onJobStateChange])
 
-  // Poll active job cleanly even if user closes sheet and reopens
+  // Subscribe to Core SSE `/v1/events` for live 5-stage progress (zero blind 850ms polling!).
+  // Keyed ONLY on jobId, active-boolean, kind, workspaceId, projectId — NEVER on activeJob.status!
+  const activeJobId = activeJob?.jobId ?? null
+  const activeJobKind = activeJob?.kind ?? null
+  const activeJobIsRunning = Boolean(
+    activeJob && isJobActiveStatus(activeJob.status),
+  )
+  const lastSeqRef = React.useRef<number>(0)
+
   React.useEffect(() => {
-    if (
-      !activeJob ||
-      !connection ||
-      (activeJob.status !== "queued" && activeJob.status !== "running")
-    ) {
+    if (!client || !activeJobId || !activeJobKind || !activeJobIsRunning) {
       return
     }
-    const base = connection.baseUrl.replace(/\/+$/, "")
-    let cancelled = false
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const res = await fetchFn(
-            `${base}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}`,
-            { headers: buildHeaders() },
-          )
-          if (!res.ok || cancelled) return
-          const body = (await res.json().catch(() => ({}))) as {
-            ok?: boolean
-            data?: LocalAiActiveJobSummary
+    const targetJobId = activeJobId
+    const targetKind = activeJobKind
+    const ac = new AbortController()
+    let finalized = false
+    lastSeqRef.current = 0
+
+    const applyTerminalOrLatestJob = async (): Promise<boolean> => {
+      if (finalized || ac.signal.aborted) return true
+      try {
+        const latest = await client.getJob(targetJobId, {
+          workspaceId,
+          signal: ac.signal,
+        })
+        if (ac.signal.aborted) return true
+
+        let parsedResult: AiRunSegmentationOutput | null = null
+        if (
+          latest.status === "succeeded" &&
+          targetKind === "core-segmentation" &&
+          latest.result
+        ) {
+          const parsed = AiRunSegmentationOutputSchema.safeParse(latest.result)
+          if (parsed.success) {
+            parsedResult = parsed.data
+          } else {
+            setError("AI 分割返回结果格式校验失败，请检查 Core 任务记录。")
           }
-          if (!body.ok || !body.data || cancelled) return
-          setActiveJob(body.data)
-          if (
-            body.data.status === "succeeded" ||
-            body.data.status === "failed" ||
-            body.data.status === "cancelled"
-          ) {
-            window.clearInterval(timer)
-            if (body.data.status === "succeeded") {
-              if (
-                body.data.kind === "download-model" ||
-                body.data.kind === "install-runtime"
-              ) {
-                await loadModels()
-              } else {
-                await onSegmentationCompleted()
+        }
+
+        setActiveJob((prev) => ({
+          jobId: latest.jobId,
+          kind: targetKind,
+          status: mergeMonotonicJobStatus(
+            prev?.jobId === latest.jobId ? prev.status : "queued",
+            latest.status,
+          ),
+          progress:
+            latest.status === "succeeded"
+              ? 100
+              : (latest.progress?.percent ?? prev?.progress ?? 0),
+          phase: latest.progress?.phase ?? latest.status,
+          message:
+            latest.progress?.message ??
+            (latest.status === "succeeded"
+              ? "AI 任务已完成"
+              : latest.error?.message ?? latest.status),
+          logs: prev?.logs ?? [],
+          error: latest.error?.message ?? null,
+          errorCode: latest.error?.code ?? null,
+          result: parsedResult,
+        }))
+
+        if (
+          latest.status === "succeeded" ||
+          latest.status === "failed" ||
+          latest.status === "cancelled"
+        ) {
+          finalized = true
+          if (latest.status === "succeeded") {
+            if (targetKind === "core-weights") {
+              await loadModelsRef.current()
+            } else if (parsedResult) {
+              const outcome: AiRunCompletedOutcome = {
+                segmentationRef: parsedResult.segmentation,
+                modelId: parsedResult.modelId,
+                displayName: parsedResult.displayName,
+                predictionStatus: parsedResult.predictionStatus,
+                segmentCount: parsedResult.segmentCount,
+                nonEmptySegmentCount: parsedResult.nonEmptySegmentCount,
+                emptySegmentCount: parsedResult.emptySegmentCount,
               }
+              setCompletedOutcome(outcome)
+              await onSegmentationCompletedRef.current(outcome)
+            } else {
+              await onSegmentationCompletedRef.current()
             }
           }
-        } catch {
-          // retry next tick
+          return true
         }
-      })()
-    }, 850)
+        return false
+      } catch {
+        return false
+      }
+    }
+
+    void (async () => {
+      let attempts = 0
+      const maxReconnectAttempts = 5
+      while (!finalized && !ac.signal.aborted && attempts <= maxReconnectAttempts) {
+        attempts += 1
+        try {
+          for await (const msg of client.subscribeEvents({
+            workspaceId,
+            projectId:
+              targetKind === "core-segmentation" ? study.projectId : undefined,
+            ...(lastSeqRef.current > 0 ? { afterSeq: lastSeqRef.current } : {}),
+            follow: true,
+            reconnect: false,
+            signal: ac.signal,
+          })) {
+            if (ac.signal.aborted || finalized) break
+            if (msg.kind !== "event") continue
+            const evt = msg.event
+            if (typeof evt.sequence === "number" && evt.sequence > lastSeqRef.current) {
+              lastSeqRef.current = evt.sequence
+            }
+            const evtJobId =
+              evt.jobId ??
+              (typeof evt.payload.jobId === "string" ? evt.payload.jobId : null)
+            if (evtJobId !== targetJobId) continue
+
+            const prog = evt.payload.progress as
+              | { percent?: number; phase?: string; message?: string }
+              | undefined
+            const statusFromPayload =
+              (typeof evt.payload.status === "string"
+                ? (evt.payload.status as LocalAiActiveJobSummary["status"])
+                : undefined) ?? mapEventTypeToStatus(evt.eventType)
+
+            if (
+              evt.eventType === "job.succeeded" ||
+              evt.eventType === "job.failed" ||
+              evt.eventType === "job.cancelled"
+            ) {
+              await applyTerminalOrLatestJob()
+              break
+            }
+
+            setActiveJob((prev) => {
+              if (!prev || prev.jobId !== targetJobId) return prev
+              const nextStatus = mergeMonotonicJobStatus(
+                prev.status,
+                statusFromPayload,
+              )
+              return {
+                ...prev,
+                status: nextStatus,
+                progress:
+                  typeof prog?.percent === "number"
+                    ? Math.max(prev.progress, prog.percent)
+                    : prev.progress,
+                phase: prog?.phase ?? prev.phase,
+                message: prog?.message ?? prev.message,
+              }
+            })
+          }
+        } catch {
+          // Stream dropped or unavailable; reconcile authoritative Core job below
+        }
+
+        if (finalized || ac.signal.aborted) break
+        const done = await applyTerminalOrLatestJob()
+        if (done || finalized || ac.signal.aborted) break
+        await new Promise((r) => window.setTimeout(r, Math.min(2000, 300 * attempts)))
+      }
+    })()
+
     return () => {
-      cancelled = true
-      window.clearInterval(timer)
+      ac.abort()
     }
   }, [
-    activeJob?.jobId,
-    activeJob?.status,
-    buildHeaders,
-    connection?.baseUrl,
-    fetchFn,
-    loadModels,
-    onSegmentationCompleted,
+    activeJobId,
+    activeJobIsRunning,
+    activeJobKind,
+    client,
+    workspaceId,
+    study.projectId,
   ])
 
   React.useEffect(() => {
@@ -310,142 +520,161 @@ export function LocalAiSegmentationSheet({
 
   if (!open) return null
 
-  const jobRunning = activeJob?.status === "queued" || activeJob?.status === "running"
+  const jobRunning = Boolean(activeJob && isJobActiveStatus(activeJob.status))
+  const currentStageIdx = activeJob
+    ? mapAiJobPhaseToStageIndex(activeJob.phase, activeJob.status)
+    : -1
 
-  const handleInstallRuntime = async () => {
-    if (!connection) return
+  const handlePrepareWeights = async (modelId: string) => {
+    if (!client) return
     setError(null)
     try {
-      const base = connection.baseUrl.replace(/\/+$/, "")
-      const res = await fetchFn(`${base}/v1/cases/models/install-runtime`, {
-        method: "POST",
-        headers: buildHeaders(),
+      const handle = await client.ai.prepareWeights(
+        { modelId, verifyOnly: false },
+        { workspaceId },
+      )
+      setActiveJob({
+        jobId: handle.jobId,
+        kind: "core-weights",
+        status: handle.status,
+        progress: 5,
+        phase: "weights",
+        message: `正在准备并校验 ${modelId} 权重…`,
+        logs: [],
+        error: null,
       })
-      const body = (await res.json().catch(() => ({}))) as {
-        ok?: boolean
-        data?: LocalAiActiveJobSummary
-        error?: { message?: string }
-      }
-      if (!res.ok || !body.ok || !body.data) {
-        throw new Error(body.error?.message || `触发环境安装失败 (HTTP ${res.status})`)
-      }
-      setActiveJob(body.data)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
   }
 
-  const handleDownloadModel = async (modelId: string) => {
-    if (!connection) return
+  const handleRunSegmentation = async (overrideDevice?: "auto" | "gpu" | "cpu") => {
+    if (!client) return
     setError(null)
+    setCompletedOutcome(null)
+    setGovernanceNotice(null)
+    const effectiveDevice = overrideDevice ?? device
     try {
-      const base = connection.baseUrl.replace(/\/+$/, "")
-      const res = await fetchFn(`${base}/v1/cases/models/download`, {
-        method: "POST",
-        headers: buildHeaders(true),
-        body: JSON.stringify({ modelId }),
-      })
-      const body = (await res.json().catch(() => ({}))) as {
-        ok?: boolean
-        data?: LocalAiActiveJobSummary
-        error?: { message?: string }
-      }
-      if (!res.ok || !body.ok || !body.data) {
-        throw new Error(body.error?.message || `触发下载失败 (HTTP ${res.status})`)
-      }
-      setActiveJob(body.data)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const handleRunSegmentation = async () => {
-    if (!connection) return
-    setError(null)
-    try {
-      const base = connection.baseUrl.replace(/\/+$/, "")
-      const res = await fetchFn(`${base}/v1/cases/models/segment`, {
-        method: "POST",
-        headers: buildHeaders(true),
-        body: JSON.stringify({
-          workspaceId,
-          projectId: study.projectId,
-          volumeId: study.volumeRef.id,
-          volumeRevision: study.volumeRef.revision,
+      const handle = await client.ai.runSegmentation(
+        {
+          volume: study.volumeRef,
           modelId: selectedModelId,
           backend,
-          device,
+          device: effectiveDevice,
+          fallbackToCpu,
+          resultMode: "derived-segmentation-set",
           autoReconstruct3d,
-        }),
+        },
+        { workspaceId, projectId: study.projectId },
+      )
+      setActiveJob({
+        jobId: handle.jobId,
+        kind: "core-segmentation",
+        status: handle.status,
+        progress: 4,
+        phase: "preparing",
+        message: `已提交 Core AI 分割任务 (${selectedModelId})…`,
+        logs: [],
+        error: null,
       })
-      const body = (await res.json().catch(() => ({}))) as {
-        ok?: boolean
-        data?: LocalAiActiveJobSummary
-        error?: { message?: string }
-      }
-      if (!res.ok || !body.ok || !body.data) {
-        throw new Error(body.error?.message || `启动分割任务失败 (HTTP ${res.status})`)
-      }
-      setActiveJob(body.data)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
   }
 
   const handleCancelJob = async () => {
-    if (!activeJob || !connection) return
+    if (!activeJob || !client) return
     try {
-      const base = connection.baseUrl.replace(/\/+$/, "")
-      const res = await fetchFn(
-        `${base}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}/cancel`,
-        { method: "POST", headers: buildHeaders() },
+      const cancelled = await client.cancelJob(activeJob.jobId, { workspaceId })
+      setActiveJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: cancelled.status,
+              phase: "cancelled",
+              message: "已请求终止推理进程树…",
+            }
+          : null,
       )
-      const body = (await res.json().catch(() => ({}))) as {
-        ok?: boolean
-        data?: LocalAiActiveJobSummary
-      }
-      if (body.ok && body.data) setActiveJob(body.data)
     } catch {
       // ignore
     }
   }
 
+  const handleAdoptDraftClick = async () => {
+    if (!completedOutcome || !onAdoptCandidateToDraft) return
+    setGovernanceBusy("draft")
+    setGovernanceNotice(null)
+    try {
+      await onAdoptCandidateToDraft(
+        completedOutcome.segmentationRef,
+        completedOutcome.displayName,
+      )
+      setGovernanceNotice("已采用到可编辑草稿，可立即在 2D/MPR 中精修。")
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setGovernanceBusy(null)
+    }
+  }
+
+  const handleSubmitReviewClick = async () => {
+    if (!completedOutcome || !onSubmitCandidateForReview) return
+    setGovernanceBusy("review")
+    setGovernanceNotice(null)
+    try {
+      await onSubmitCandidateForReview(
+        completedOutcome.segmentationRef,
+        completedOutcome.displayName,
+      )
+      setGovernanceNotice("已提交至人工审核队列（批准/驳回严格由人类裁决）。")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setGovernanceBusy(null)
+    }
+  }
+
+  const formatDatasetStatusLabel = (model: AiModelCatalogEntry): string =>
+    model.requiredDatasets
+      .map((d) => `${d.taskId}${d.ready ? "✓" : "○"}`)
+      .join("+")
+
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="本地 AI 自动分割"
+      aria-label="专用医学 AI 自动分割"
       data-testid="local-ai-seg-sheet"
       onClick={onClose}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[86vh] w-[524px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
+        className="flex max-h-[88vh] w-[552px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
       >
         {/* Header (48px) */}
         <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
           <div className="flex min-w-0 items-center gap-2">
             <CpuIcon className="size-4 shrink-0 text-warm-clay" aria-hidden="true" />
-            <h2 className="truncate text-sm font-semibold">本地 AI 自动分割</h2>
+            <h2 className="truncate text-sm font-semibold">专用医学 AI 分割</h2>
             {modelsData ? (
               <div className="hidden items-center gap-1 sm:flex">
                 <Badge
                   variant={modelsData.runtime.cudaAvailable ? "secondary" : "outline"}
                   className="h-4 px-1.5 font-mono text-[9.5px]"
-                  title={modelsData.runtime.gpuName ?? undefined}
+                  data-testid="ai-sheet-gpu-badge"
                 >
                   {modelsData.runtime.cudaAvailable
-                    ? "CUDA GPU ✓"
-                    : modelsData.runtime.torchInstalled
-                      ? "PyTorch CPU"
-                      : "PyTorch 未装"}
+                    ? `GPU ${formatVramGb(modelsData.runtime.freeVramMb)}/${formatVramGb(modelsData.runtime.totalVramMb)}`
+                    : "CPU 模式"}
                 </Badge>
                 <Badge
-                  variant={modelsData.runtime.totalsegmentatorInstalled ? "secondary" : "outline"}
+                  variant="outline"
                   className="h-4 px-1.5 font-mono text-[9.5px]"
                 >
-                  推理引擎 {modelsData.runtime.totalsegmentatorInstalled ? "✓" : "未装"}
+                  槽位 {modelsData.runtime.activeGpuJobs}/{modelsData.runtime.gpuConcurrencyLimit}
                 </Badge>
               </div>
             ) : null}
@@ -456,8 +685,8 @@ export function LocalAiSegmentationSheet({
               variant="ghost"
               size="icon-xs"
               disabled={loading}
-              aria-label="刷新本地模型状态"
-              onClick={() => void loadModels()}
+              aria-label="刷新模型与权重状态"
+              onClick={() => void loadModelsAndReconnect()}
             >
               <RefreshCwIcon className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             </Button>
@@ -475,33 +704,40 @@ export function LocalAiSegmentationSheet({
 
         {/* Body */}
         <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4 text-xs">
-          {/* Target Study Summary */}
-          <div className="flex items-center justify-between rounded-xl border border-border bg-muted/35 px-3 py-2">
-            <div className="min-w-0">
-              <div className="truncate font-medium text-foreground">{study.name}</div>
-              <div className="font-mono text-[10.5px] text-muted-foreground">
-                {study.volumeRef.id}@{study.volumeRef.revision} · {study.dimensionsXYZ.join("×")}
+          {/* Structured Study Recommendation Banner */}
+          <div
+            className="space-y-1.5 rounded-xl border border-border bg-muted/35 px-3 py-2"
+            data-testid="ai-structured-recommendation"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate font-medium text-foreground">{study.name}</div>
+                <div className="font-mono text-[10.5px] text-muted-foreground">
+                  {recommended.signals.modality} · {recommended.signals.intensityUnit} · Z{" "}
+                  {recommended.signals.zCoverageMm.toFixed(0)} mm · {study.dimensionsXYZ.join("×")}
+                </div>
               </div>
+              <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+                {study.segmentations.length > 0
+                  ? `${study.segmentations.length} 份分割`
+                  : "仅影像"}
+              </Badge>
             </div>
-            <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
-              {study.segmentations.length > 0
-                ? `已有 ${study.segmentations[0]?.segments.length ?? 0} 结构`
-                : "仅 CT 影像"}
-            </Badge>
+            <div className="text-[11px] text-warm-clay">{recommended.reason}</div>
           </div>
 
           {/* Model Selection Radio List */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-[11px] font-semibold text-muted-foreground">
-                选择分割模型
+                选择模型（含 Dataset 591 病灶专检）
               </div>
               <div className="flex items-center gap-1" role="tablist" aria-label="按部位筛选模型">
                 {(
                   [
                     { id: "all", label: "全部" },
-                    { id: "liver", label: "肝脏与肿瘤" },
-                    { id: "thorax", label: "胸部肺结节" },
+                    { id: "liver", label: "肝脏与病灶" },
+                    { id: "thorax", label: "胸部" },
                     { id: "abdomen", label: "多器官" },
                   ] as const
                 ).map((tab) => (
@@ -522,127 +758,127 @@ export function LocalAiSegmentationSheet({
                 ))}
               </div>
             </div>
+
             {modelsData?.runtime.gpuName ? (
-              <div className="flex items-center justify-between rounded-lg bg-emerald-500/8 px-2.5 py-1 text-[10.5px] text-emerald-800 dark:text-emerald-300">
+              <div
+                className="flex items-center justify-between rounded-lg bg-emerald-500/8 px-2.5 py-1 text-[10.5px] text-emerald-800 dark:text-emerald-300"
+                data-testid="ai-sheet-gpu-telemetry"
+              >
                 <span className="truncate">
-                  GPU 推理引擎：{modelsData.runtime.gpuName}
+                  {modelsData.runtime.gpuName}
+                  {modelsData.runtime.freeVramMb !== null
+                    ? ` · 可用显存 ${formatVramGb(modelsData.runtime.freeVramMb)} / ${formatVramGb(modelsData.runtime.totalVramMb)}`
+                    : ""}
                 </span>
                 <span className="shrink-0 font-mono text-[10px]">
-                  {modelsData.runtime.totalsegmentatorInstalled ? "内置 uv 就绪" : "待安装依赖"}
+                  并发上限 {modelsData.runtime.gpuConcurrencyLimit}
                 </span>
               </div>
             ) : null}
+
             {modelsData ? (
               <div className="space-y-1.5" data-testid="local-ai-seg-models-list">
                 {modelsData.models
                   .filter(
                     (m) =>
-                      m.enabled !== false &&
-                      (categoryFilter === "all" || (m.category ?? "liver") === categoryFilter),
+                      m.enabled &&
+                      (categoryFilter === "all" || m.category === categoryFilter),
                   )
                   .map((m) => {
-                  const selected = selectedModelId === m.id
-                  const isRecommended = recommended.modelId === m.id || m.isDefault === true
-                  const displayTitle = m.displayName || m.label
-                  return (
-                    <div
-                      key={m.id}
-                      onClick={() => setSelectedModelId(m.id)}
-                      className={`flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border px-3 py-2 transition-colors ${
-                        selected
-                          ? "border-brand-clay bg-selected-clay/50"
-                          : "border-border bg-background hover:bg-muted/40"
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-foreground">{displayTitle}</div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          {m.organLabel ? (
+                    const selected = selectedModelId === m.id
+                    const isRecommended = recommended.modelId === m.id
+                    const estSec =
+                      modelsData.runtime.cudaAvailable && device !== "cpu"
+                        ? m.estimatedSecondsGpu
+                        : m.estimatedSecondsCpu
+                    return (
+                      <div
+                        key={m.id}
+                        data-testid={`ai-model-option-${m.id}`}
+                        onClick={() => setSelectedModelId(m.id)}
+                        className={`flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border px-3 py-2 transition-colors ${
+                          selected
+                            ? "border-brand-clay bg-selected-clay/50"
+                            : "border-border bg-background hover:bg-muted/40"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-foreground">
+                            {m.displayName || m.label}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
                             <Badge variant="outline" className="h-4 px-1.5 text-[9.5px] font-normal">
                               {m.organLabel}
                             </Badge>
-                          ) : null}
-                          {m.isDefault ? (
-                            <Badge variant="secondary" className="h-4 px-1.5 text-[9.5px]">
-                              设置默认
+                            <Badge
+                              variant={m.nonCommercial ? "outline" : "secondary"}
+                              className="h-4 px-1.5 font-mono text-[9.5px]"
+                              data-testid={`ai-model-license-${m.id}`}
+                            >
+                              {m.nonCommercial ? "非商业学术" : m.license}
                             </Badge>
-                          ) : isRecommended ? (
-                            <Badge variant="secondary" className="h-4 px-1.5 text-[9.5px]">
-                              当前影像推荐
+                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-[9.5px]">
+                              {formatDatasetStatusLabel(m)}
                             </Badge>
-                          ) : null}
+                            {estSec ? (
+                              <span className="font-mono text-[9.5px] text-muted-foreground">
+                                ~{estSec}s
+                              </span>
+                            ) : null}
+                            {isRecommended ? (
+                              <Badge variant="secondary" className="h-4 px-1.5 text-[9.5px]">
+                                推荐
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <p className="mt-1 text-[10.5px] text-muted-foreground">
+                            {m.description}
+                          </p>
                         </div>
-                        <p className="mt-1 text-[10.5px] text-muted-foreground">
-                          {m.description}
-                        </p>
+                        <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                          {m.weightsReady ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300"
+                              data-testid={`ai-model-weights-ready-${m.id}`}
+                            >
+                              <CheckCircle2Icon className="size-3.5" />
+                              权重就绪
+                            </span>
+                          ) : !readOnly ? (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={jobRunning}
+                              data-testid={`ai-model-prepare-btn-${m.id}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handlePrepareWeights(m.id)
+                              }}
+                              className="h-6 px-2 text-[10.5px]"
+                            >
+                              <DownloadIcon className="mr-1 size-3" />
+                              预下载
+                            </Button>
+                          ) : (
+                            <span className="text-[10px] text-muted-foreground">需权重</span>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-                        {m.weightsReady ? (
-                          <span className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                            <CheckCircle2Icon className="size-3.5" />
-                            权重就绪
-                          </span>
-                        ) : !readOnly ? (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={jobRunning}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              void handleDownloadModel(m.id)
-                            }}
-                            className="h-6 px-2 text-[10.5px]"
-                          >
-                            <DownloadIcon className="mr-1 size-3" />
-                            预下载
-                          </Button>
-                        ) : (
-                          <span className="text-[10px] text-muted-foreground">按需下载</span>
-                        )}
-                      </div>
-                    </div>
-                  )
-                })}
+                    )
+                  })}
               </div>
             ) : loading ? (
               <div className="rounded-xl border border-dashed border-border py-6 text-center text-muted-foreground">
-                正在检查本机 AI 模型与权重…
+                正在读取 Core AI 模型目录与实时显存状态…
               </div>
             ) : (
               <div className="rounded-xl border border-dashed border-border px-3 py-4 text-center text-muted-foreground">
-                当前服务端未启用本地案例模型运行器（启动 Studio 时传入案例目录即可启用）。
+                无法连接 Core AI 模型服务。
               </div>
             )}
           </div>
 
-          {/* Runtime Auto-Install Card if local AI engine isn't installed yet */}
-          {modelsData && !modelsData.runtime.totalsegmentatorInstalled ? (
-            <div className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-950 dark:text-amber-200">
-              <div className="flex items-start justify-between gap-2">
-                <span>
-                  本机尚未安装<strong>内置深度学习推理依赖</strong>。点击右侧按钮可一键自动安装，或先切至「快速烟测」演示流程。
-                </span>
-                {!readOnly ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    disabled={jobRunning}
-                    data-agent-confirm="通过本机 uv 安装深度学习分割推理依赖"
-                    data-testid="local-ai-install-runtime-btn"
-                    onClick={() => void handleInstallRuntime()}
-                    className="shrink-0"
-                  >
-                    <DownloadIcon className="mr-1 size-3" />
-                    一键安装 AI 环境
-                  </Button>
-                ) : null}
-              </div>
-              <code className="block truncate rounded bg-black/10 px-2 py-1 font-mono text-[10px] dark:bg-white/10">
-                {modelsData.runtime.installAiHint}
-              </code>
-            </div>
-          ) : null}
 
           {/* Execution Options */}
           <div className="grid grid-cols-2 gap-2.5">
@@ -651,13 +887,18 @@ export function LocalAiSegmentationSheet({
               <select
                 value={backend}
                 onChange={(e) =>
-                  setBackend(e.target.value as "totalsegmentator" | "heuristic-smoke" | "http")
+                  setBackend(e.target.value as AiProviderBackendId)
                 }
                 data-testid="local-ai-seg-backend-select"
                 className="h-8 rounded-lg border border-input bg-background px-2 text-xs text-foreground"
               >
                 {(
-                  modelsData?.backends ?? [
+                  modelsData?.backends.filter(
+                    (b) =>
+                      b.id === "totalsegmentator" ||
+                      b.id === "heuristic-smoke" ||
+                      b.id === "http",
+                  ) ?? [
                     { id: "totalsegmentator", label: "本机深度学习引擎 (GPU/CPU)" },
                     { id: "heuristic-smoke", label: "快速烟测引擎 (零 GPU)" },
                     { id: "http", label: "远程 HTTP 推理服务" },
@@ -684,28 +925,44 @@ export function LocalAiSegmentationSheet({
             </label>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-            <input
-              type="checkbox"
-              checked={autoReconstruct3d}
-              onChange={(e) => setAutoReconstruct3d(e.target.checked)}
-              className="accent-brand-clay"
-            />
-            <span>分割完成后自动重建正式 3D VTK 表面</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={fallbackToCpu}
+                onChange={(e) => setFallbackToCpu(e.target.checked)}
+                className="accent-brand-clay"
+              />
+              <span>显存不足时自动回退 CPU</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={autoReconstruct3d}
+                onChange={(e) => setAutoReconstruct3d(e.target.checked)}
+                className="accent-brand-clay"
+              />
+              <span>完成后自动重建 3D 表面</span>
+            </label>
+          </div>
 
-          {/* Active Job Live Progress */}
+          {/* Core SSE 5-Stage Progress Strip */}
           {activeJob ? (
-            <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-[11px]">
+            <div
+              className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-[11px]"
+              data-testid="ai-job-sse-progress"
+              data-job-status={activeJob.status}
+              data-stage-index={String(currentStageIdx)}
+            >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-foreground">
                   {activeJob.status === "succeeded"
-                    ? "任务已完成 ✓"
+                    ? "Core AI 任务已完成 ✓"
                     : activeJob.status === "failed"
                       ? "任务失败"
                       : activeJob.status === "cancelled"
-                        ? "已取消"
-                        : `${activeJob.phase || "运行中"}…`}
+                        ? "已终止"
+                        : `${AI_JOB_STAGES[Math.max(0, currentStageIdx)]?.label ?? activeJob.phase}…`}
                 </span>
                 <div className="flex items-center gap-2">
                   <span className="font-mono">{Math.round(activeJob.progress)}%</span>
@@ -714,6 +971,7 @@ export function LocalAiSegmentationSheet({
                       type="button"
                       size="xs"
                       variant="outline"
+                      data-testid="ai-job-cancel-btn"
                       onClick={() => void handleCancelJob()}
                       className="h-5 px-1.5 text-[10px]"
                     >
@@ -723,30 +981,130 @@ export function LocalAiSegmentationSheet({
                   ) : null}
                 </div>
               </div>
-              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                <div
-                  className="h-full bg-brand-clay transition-all"
-                  style={{ width: `${Math.max(4, Math.min(100, activeJob.progress))}%` }}
-                />
+
+              {/* 5-stage visual progress pills */}
+              <div
+                className="mt-2 grid grid-cols-5 gap-1"
+                data-testid="ai-job-5stage-bar"
+              >
+                {AI_JOB_STAGES.map((stage, idx) => {
+                  const done =
+                    activeJob.status === "succeeded" || idx < currentStageIdx
+                  const active = jobRunning && idx === currentStageIdx
+                  return (
+                    <div
+                      key={stage.id}
+                      data-stage={stage.id}
+                      data-state={done ? "done" : active ? "active" : "pending"}
+                      className={`rounded px-1.5 py-0.5 text-center text-[9.5px] font-medium transition-colors ${
+                        done
+                          ? "bg-emerald-500/20 text-emerald-800 dark:text-emerald-300"
+                          : active
+                            ? "bg-brand-clay text-white"
+                            : "bg-muted/70 text-muted-foreground"
+                      }`}
+                    >
+                      {stage.label}
+                    </div>
+                  )
+                })}
               </div>
-              <div className="mt-1 truncate text-[10.5px] text-muted-foreground">
+
+              <div className="mt-1.5 truncate text-[10.5px] text-muted-foreground">
                 {activeJob.error || activeJob.message}
               </div>
-              {activeJob.logs.length > 0 ? (
-                <details open={jobRunning} className="mt-2">
-                  <summary className="cursor-pointer text-[10px] text-muted-foreground hover:text-foreground">
-                    实时日志详情 ({activeJob.logs.length} 行 · UTF-8)
-                  </summary>
-                  <pre className="mt-1 max-h-36 overflow-y-auto rounded bg-[#0f1115] p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-zinc-200">
-                    {activeJob.logs.slice(-16).join("\n")}
-                  </pre>
-                </details>
+
+              {activeJob.status === "failed" &&
+              activeJob.errorCode === "LIMIT_EXCEEDED" &&
+              !readOnly ? (
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5">
+                  <span className="text-[10.5px] text-amber-900 dark:text-amber-200">
+                    GPU 显存不足 (LIMIT_EXCEEDED)，可立即改用 CPU 执行。
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    data-testid="ai-oom-retry-cpu-btn"
+                    onClick={() => void handleRunSegmentation("cpu")}
+                  >
+                    改用 CPU 重试
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Completed AI Candidate Governance Card (Adopt to Draft / Submit Human Review — NEVER auto-approve!) */}
+          {completedOutcome ? (
+            <div
+              className="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-500/8 p-3 text-[11px]"
+              data-testid="ai-completed-candidate-card"
+              data-prediction-status={completedOutcome.predictionStatus}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                  {completedOutcome.predictionStatus === "empty" ? (
+                    <AlertTriangleIcon className="size-3.5 text-amber-500" />
+                  ) : (
+                    <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span>
+                    候选分割已入库 · {formatArtifactRef(completedOutcome.segmentationRef)}
+                  </span>
+                </div>
+                <Badge variant="outline" className="h-4 px-1.5 font-mono text-[9.5px]">
+                  {completedOutcome.predictionStatus === "empty"
+                    ? "合法空预测 (0 体素)"
+                    : `${completedOutcome.nonEmptySegmentCount}/${completedOutcome.segmentCount} 非空结构`}
+                </Badge>
+              </div>
+              <p className="text-[10.5px] text-muted-foreground">
+                AI 候选始终保持未认可状态，请按临床治理流程进入草稿精修或提交人工复核：
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {onAdoptCandidateToDraft ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={readOnly || governanceBusy !== null}
+                    data-testid="ai-adopt-to-draft-btn"
+                    onClick={() => void handleAdoptDraftClick()}
+                  >
+                    <FileEditIcon className="mr-1 size-3" />
+                    {governanceBusy === "draft" ? "创建草稿中…" : "采用到草稿精修"}
+                  </Button>
+                ) : null}
+                {onSubmitCandidateForReview ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={readOnly || governanceBusy !== null}
+                    data-testid="ai-submit-review-btn"
+                    onClick={() => void handleSubmitReviewClick()}
+                  >
+                    <SendIcon className="mr-1 size-3" />
+                    {governanceBusy === "review" ? "提交审核中…" : "提交人工审核"}
+                  </Button>
+                ) : null}
+              </div>
+              {governanceNotice ? (
+                <div
+                  className="text-[10.5px] text-emerald-700 dark:text-emerald-300"
+                  data-testid="ai-governance-notice"
+                >
+                  {governanceNotice}
+                </div>
               ) : null}
             </div>
           ) : null}
 
           {error ? (
-            <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
+            <div
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-[11px] text-destructive"
+              data-testid="ai-sheet-error"
+            >
               {error}
             </div>
           ) : null}
@@ -766,7 +1124,7 @@ export function LocalAiSegmentationSheet({
               }}
             >
               <UploadIcon className="mr-1 size-3" />
-              导入已有 SEG
+              导入 SEG
             </Button>
             {onOpenAiModelsSettings ? (
               <Button
@@ -780,7 +1138,7 @@ export function LocalAiSegmentationSheet({
                 }}
               >
                 <SettingsIcon className="mr-1 size-3" />
-                设置预设与名称
+                模型设置
               </Button>
             ) : null}
             {onNavigateCases ? (
@@ -794,7 +1152,7 @@ export function LocalAiSegmentationSheet({
                 }}
               >
                 <ExternalLinkIcon className="mr-1 size-3" />
-                案例目录
+                研究目录
               </Button>
             ) : null}
           </div>
@@ -806,8 +1164,8 @@ export function LocalAiSegmentationSheet({
             data-testid="local-ai-seg-run-btn"
             onClick={() => void handleRunSegmentation()}
           >
-            <PlayIcon className="mr-1 size-3.5 fill-current" />
-            {jobRunning ? "推理运行中…" : "开始自动分割"}
+            <PlayIcon className="mr-1 size-3.5" />
+            {jobRunning ? "AI 推理中…" : "开始 AI 分割"}
           </Button>
         </div>
       </div>

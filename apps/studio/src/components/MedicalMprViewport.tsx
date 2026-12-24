@@ -100,6 +100,23 @@ export interface EphemeralLocalDistanceRecord {
   readonly distanceMm: number
 }
 
+export type ComparisonLineStyle = "solid" | "dashed" | "dotted"
+
+export interface ComparisonOverlayEntry {
+  readonly id: string
+  readonly label: string
+  readonly segmentationRef: ArtifactRef
+  readonly segmentIds: readonly string[]
+  readonly colorRgb: readonly [number, number, number]
+  readonly lineStyle: ComparisonLineStyle
+  readonly opacity?: number
+}
+
+export interface ComparisonOverlaySpec {
+  readonly entries: readonly ComparisonOverlayEntry[]
+  readonly peekHidden?: boolean
+}
+
 export type MprOverlayRenderMode = "both" | "contour" | "fill"
 
 export interface MedicalMprViewportProps {
@@ -127,6 +144,7 @@ export interface MedicalMprViewportProps {
   readonly activeCommentRoiPoints?: readonly Vec2[]
   readonly relocatedCommentAnchor?: ActiveRelocatedAnchorState | null
   readonly reviewDiffOverlay?: ReviewDiffOverlaySpec | null
+  readonly comparisonOverlay?: ComparisonOverlaySpec | null
   readonly geometryPreviewOverlay?: GeometryPreviewOverlaySpec | null
   readonly activeDistanceStart?: PickedPlanePointLPS | null
   readonly committedDistances?: readonly StudioGeometryFormalDistanceRecord[]
@@ -229,6 +247,7 @@ export function MedicalMprViewport({
   activeCommentRoiPoints = [],
   relocatedCommentAnchor = null,
   reviewDiffOverlay = null,
+  comparisonOverlay = null,
   geometryPreviewOverlay = null,
   activeDistanceStart = null,
   committedDistances = [],
@@ -441,8 +460,15 @@ export function MedicalMprViewport({
           }
         }
       }
+      if (comparisonOverlay && !comparisonOverlay.peekHidden) {
+        for (const entry of comparisonOverlay.entries.slice(0, 2)) {
+          for (const segId of entry.segmentIds) {
+            void store.ensureAxialMaskSlice(entry.segmentationRef, segId, sliceIndex)
+          }
+        }
+      }
     }
-  }, [store, plane, sliceIndex, showOverlay, segmentationRef, segmentLayers, reviewDiffOverlay])
+  }, [store, plane, sliceIndex, showOverlay, segmentationRef, segmentLayers, reviewDiffOverlay, comparisonOverlay])
 
   const drawRect = React.useMemo(
     () => computeViewportDrawRect(stageSize.width, stageSize.height, planeDesc, zoom, pan, 28),
@@ -769,6 +795,80 @@ export function MedicalMprViewport({
           drawClassContours(3, "#facc15", [2, 2], 1.25)
           drawClassContours(2, "#fb923c", [6, 3], 2)
           drawClassContours(1, "#22d3ee", [], 2)
+        }
+
+        // Display-only Multi-Model Comparison Overlays (up to 2 pinned segmentations, distinct solid/dashed/dotted contours, Space quick-peek toggle; NEVER mutates offscreenRef!)
+        if (
+          comparisonOverlay &&
+          !comparisonOverlay.peekHidden &&
+          comparisonOverlay.entries.length > 0 &&
+          showOverlay
+        ) {
+          const w = planeDesc.width
+          const h = planeDesc.height
+          const cellW = drawRect.drawW / Math.max(1, w)
+          const cellH = drawRect.drawH / Math.max(1, h)
+          for (const entry of comparisonOverlay.entries.slice(0, 2)) {
+            const unionMask = new Uint8Array(w * h)
+            let anyFg = false
+            for (const segId of entry.segmentIds) {
+              const m = store.extractPlaneMask(
+                entry.segmentationRef,
+                segId,
+                plane,
+                sliceIndex,
+              )
+              if (!m) continue
+              const len = Math.min(m.length, unionMask.length)
+              for (let i = 0; i < len; i += 1) {
+                if (m[i]) {
+                  unionMask[i] = 1
+                  anyFg = true
+                }
+              }
+            }
+            if (!anyFg) continue
+            const [r, g, b] = entry.colorRgb
+            const dash =
+              entry.lineStyle === "dashed"
+                ? [6, 4]
+                : entry.lineStyle === "dotted"
+                  ? [2, 3]
+                  : []
+            ctx.save()
+            ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${entry.opacity ?? 0.92})`
+            ctx.lineWidth = entry.lineStyle === "solid" ? 2 : 1.75
+            ctx.setLineDash(dash)
+            ctx.beginPath()
+            for (let v = 0; v < h; v += 1) {
+              const rowOff = v * w
+              const y0 = drawRect.drawY + v * cellH
+              const y1 = y0 + cellH
+              for (let u = 0; u < w; u += 1) {
+                if (!unionMask[rowOff + u]) continue
+                const x0 = drawRect.drawX + u * cellW
+                const x1 = x0 + cellW
+                if (v === 0 || !unionMask[(v - 1) * w + u]) {
+                  ctx.moveTo(x0, y0)
+                  ctx.lineTo(x1, y0)
+                }
+                if (v === h - 1 || !unionMask[(v + 1) * w + u]) {
+                  ctx.moveTo(x0, y1)
+                  ctx.lineTo(x1, y1)
+                }
+                if (u === 0 || !unionMask[rowOff + u - 1]) {
+                  ctx.moveTo(x0, y0)
+                  ctx.lineTo(x0, y1)
+                }
+                if (u === w - 1 || !unionMask[rowOff + u + 1]) {
+                  ctx.moveTo(x1, y0)
+                  ctx.lineTo(x1, y1)
+                }
+              }
+            }
+            ctx.stroke()
+            ctx.restore()
+          }
         }
       }
     }
@@ -1366,6 +1466,7 @@ export function MedicalMprViewport({
     activeCommentRoiPoints,
     relocatedCommentAnchor,
     reviewDiffOverlay,
+    comparisonOverlay,
     geometryPreviewOverlay,
     activeDistanceStart,
     committedDistances,
@@ -1790,6 +1891,8 @@ export function MedicalMprViewport({
       data-wl-width={String(windowWidth)}
       data-wl-level={String(windowLevel)}
       data-diff-mode={reviewDiffOverlay?.mode ?? ""}
+      data-comparison-count={String(comparisonOverlay?.entries.slice(0, 2).length ?? 0)}
+      data-comparison-peek-hidden={comparisonOverlay?.peekHidden ? "true" : "false"}
       data-draw-x={drawRect.drawX.toFixed(3)}
       data-draw-y={drawRect.drawY.toFixed(3)}
       data-draw-w={drawRect.drawW.toFixed(3)}

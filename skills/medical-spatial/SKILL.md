@@ -163,5 +163,6 @@ If an unrecoverable failure occurs (e.g., stale baseline or unauthorized scope),
 ## References
 
 - Read [`references/commands.md`](references/commands.md) for exact CLI flags, compact discovery flags, `comment wait-delivery`, `mcp serve`, and full subcommand mappings (`project`, `nifti`, `spatial`, `algorithm`, `export`, `scene`, `exec`, `draft`, `review`, `run`).
+- Read [`references/ai-models.md`](references/ai-models.md) for Core-governed specialized medical AI operations (`medical ai list-models | configure | prepare-weights | run`), composite dataset weights (including Dataset 591 `liver_lesions`), legal empty-prediction handling (`predictionStatus: "empty"`), GPU mutex, and human-only review boundaries.
 - Read [`references/measurement.md`](references/measurement.md) for the formal 2-point patient-LPS measurement workflow (`annotation create-point` -> `spatial distance` -> `spatial inspect-distance` -> `comment reply` -> cross-entry verification).
 - Read [`references/error-recovery.md`](references/error-recovery.md) whenever any `medical` command exits non-zero (`2`–`7`), returns `"status": "partial"`, or fails with a Core error code or `details.reason`.

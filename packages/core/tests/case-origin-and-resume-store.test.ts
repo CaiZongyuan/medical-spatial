@@ -136,10 +136,10 @@ describe("Core SQLite Migration v11: project_case_origins & workspace_resume_rec
       openStores.push(upgraded)
 
       const info = upgraded.getWorkspaceInfo()
-      expect(CURRENT_STORE_SCHEMA_VERSION).toBe(11)
-      expect(info.sqlite.schemaUserVersion).toBe(11)
+      expect(CURRENT_STORE_SCHEMA_VERSION).toBe(12)
+      expect(info.sqlite.schemaUserVersion).toBe(12)
       expect(info.appliedMigrations.map((m) => m.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
       ])
 
       const legacyProject = upgraded.getProject("proj-legacy")

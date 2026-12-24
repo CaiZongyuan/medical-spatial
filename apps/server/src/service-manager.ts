@@ -26,6 +26,7 @@ import {
   formatLoopbackBaseUrl,
 } from "@medical-spatial/core"
 import { createServerRuntime, type ServerRuntime } from "./app.js"
+import type { AiRuntimeCoordinatorOptions } from "./ai-providers/index.js"
 import type { CasePackageInstantiatorFaultHooks } from "./case-package-instantiator.js"
 import type { CasePackageManifestOverride } from "./case-package-manager.js"
 import {
@@ -54,6 +55,10 @@ export interface EnsureWorkspaceServiceOptions {
   workerOptions?: WorkerManagerOptions
   resourceBudget?: Partial<CoreResourceBudget>
   researchExecutorAdapter?: ResearchExecutorAdapter
+  aiRuntimeOptions?: Omit<
+    AiRuntimeCoordinatorOptions,
+    "authManager" | "getOperationRegistry" | "nowMs"
+  >
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
   caseRoots?: readonly string[]
@@ -131,6 +136,10 @@ export interface StartMultiWorkspaceServiceOptions {
   workerOptions?: WorkerManagerOptions
   resourceBudget?: Partial<CoreResourceBudget>
   researchExecutorAdapter?: ResearchExecutorAdapter
+  aiRuntimeOptions?: Omit<
+    AiRuntimeCoordinatorOptions,
+    "authManager" | "getOperationRegistry" | "nowMs"
+  >
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
   caseRoots?: readonly string[]
@@ -341,6 +350,7 @@ export async function ensureWorkspaceService(
     workerOptions: { logger: () => {}, ...options.workerOptions },
     resourceBudget: options.resourceBudget,
     researchExecutorAdapter: options.researchExecutorAdapter,
+    aiRuntimeOptions: options.aiRuntimeOptions,
     allowedImportRoots: options.allowedImportRoots,
     allowedRestoreRoots: options.allowedRestoreRoots,
     caseRoots: options.caseRoots,
@@ -488,6 +498,7 @@ export async function startMultiWorkspaceService(
     workerOptions: { logger: () => {}, ...options.workerOptions },
     resourceBudget: options.resourceBudget,
     researchExecutorAdapter: options.researchExecutorAdapter,
+    aiRuntimeOptions: options.aiRuntimeOptions,
     allowedImportRoots: options.allowedImportRoots,
     allowedRestoreRoots: options.allowedRestoreRoots,
     caseRoots: options.caseRoots,

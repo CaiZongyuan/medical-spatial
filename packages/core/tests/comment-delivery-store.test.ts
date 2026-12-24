@@ -276,8 +276,8 @@ describe("MS-37 Comment Delivery Lifecycle — Migration v6, Single-Claim Idempo
       workspaceId: "ws-ms37",
     })
     openStores.push(v6)
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(11)
-    expect(v6.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(11)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(12)
+    expect(v6.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(12)
 
     const deliveryBefore = v6.getCommentDelivery("cdeliv-v5")
     expect(deliveryBefore).not.toBeNull()

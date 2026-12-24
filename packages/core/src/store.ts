@@ -20,6 +20,16 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import {
   type ActorType,
+  type AiComputeDevice,
+  AiComputeDeviceSchema,
+  type AiModelConfig,
+  AiModelConfigSchema,
+  type AiModelPreset,
+  type AiModelPresetPatch,
+  AiModelPresetPatchSchema,
+  AiModelPresetSchema,
+  type AiProviderBackendId,
+  AiProviderBackendIdSchema,
   type ApiError,
   type AppliedMigration,
   type ApprovedHeadRecord,
@@ -34,6 +44,9 @@ import {
   ArtifactRevisionDetailDataSchema,
   type AssetRef,
   AssetRefSchema,
+  DEFAULT_AI_CONFIG_KEY,
+  MAX_AI_GPU_CONCURRENCY,
+  SafeAiModelEndpointSchema,
   type CommentDeliveryProgress,
   CommentDeliveryProgressSchema,
   type CommentDeliveryReassignOutcome,
@@ -465,7 +478,7 @@ export interface PinBackupAssetInput {
 
 export interface EnqueueOperationJobInput {
   jobId?: string
-  projectId: string
+  projectId: string | null
   actorId: string
   operationId: string
   operationVersion: string
@@ -477,6 +490,19 @@ export interface EnqueueOperationJobInput {
   expectedLatestRevision?: number
   targetArtifactId?: string
   beforeEnqueue?: () => void
+}
+
+export interface UpsertAiModelConfigInput {
+  readonly configKey?: string
+  readonly defaultModelId?: string
+  readonly backend?: AiProviderBackendId
+  readonly device?: AiComputeDevice
+  readonly gpuConcurrencyLimit?: number
+  readonly autoReconstruct3d?: boolean
+  readonly modelEndpoint?: string
+  readonly modelPresets?: Readonly<Record<string, AiModelPresetPatch | null>>
+  readonly backendLabels?: Readonly<Record<string, string | null>>
+  readonly updatedBy?: string | null
 }
 
 export interface CompleteJobWithStagedArtifactInput {
@@ -905,7 +931,8 @@ export interface CommitStagedWorkspaceBackupResult {
 interface RawJobRow {
   job_id: string
   workspace_id: string
-  project_id: string
+  scope_key?: string | null
+  project_id: string | null
   operation_name: string
   status: string
   staging_op_id: string | null
@@ -923,6 +950,21 @@ interface RawJobRow {
   operation_id?: string | null
   receipt_json?: string | null
   completed_at?: string | null
+}
+
+interface RawAiModelConfigRow {
+  workspace_id: string
+  config_key: string
+  default_model_id: string
+  backend: string
+  device: string
+  gpu_concurrency_limit: number
+  auto_reconstruct_3d: number
+  model_endpoint: string
+  model_presets_json: string
+  backend_labels_json: string
+  updated_by: string | null
+  updated_at: string
 }
 
 interface RawOperationRow {
@@ -5129,10 +5171,11 @@ export class WorkspaceStore {
       input.projectId !== null
         ? assertSafeSegment(input.projectId, "projectId")
         : null
-    const scopeKey = assertSafeSegment(
-      input.scopeKey ?? projectId ?? WORKSPACE_SCOPE_SENTINEL,
-      "scopeKey",
-    )
+    const rawScopeKey = input.scopeKey ?? projectId ?? WORKSPACE_SCOPE_SENTINEL
+    const scopeKey =
+      rawScopeKey === WORKSPACE_SCOPE_SENTINEL
+        ? WORKSPACE_SCOPE_SENTINEL
+        : assertSafeSegment(rawScopeKey, "scopeKey")
     const actorId = assertSafeSegment(input.actorId, "actorId")
     const now = this.nowFn()
     const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
@@ -5244,6 +5287,12 @@ export class WorkspaceStore {
   }
 
   private getJobSelectColumns(): string {
+    if (this.schemaUserVersion >= 12) {
+      return `job_id, workspace_id, scope_key, project_id, operation_name, status, staging_op_id,
+         pinned_assets_json, input_json, result_json, error_json, created_at, updated_at,
+         actor_id, operation_version, idempotency_key, input_hash, progress_json,
+         operation_id, receipt_json, completed_at`
+    }
     return this.schemaUserVersion >= 3
       ? `job_id, workspace_id, project_id, operation_name, status, staging_op_id,
          pinned_assets_json, input_json, result_json, error_json, created_at, updated_at,
@@ -5352,7 +5401,17 @@ export class WorkspaceStore {
         "Operation job lifecycle requires workspace schema version >= 3.",
       )
     }
-    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const projectId =
+      input.projectId !== null
+        ? assertSafeSegment(input.projectId, "projectId")
+        : null
+    if (projectId === null && this.schemaUserVersion < 12) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        "Workspace-scoped async jobs require workspace schema version >= 12.",
+      )
+    }
+    const scopeKey = projectId ?? WORKSPACE_SCOPE_SENTINEL
     const actorId = assertSafeSegment(input.actorId, "actorId")
     const jobId = input.jobId
       ? assertSafeSegment(input.jobId, "jobId")
@@ -5379,23 +5438,43 @@ export class WorkspaceStore {
     try {
       // D03 step 2: check existing idempotent job BEFORE checking expectedLatestRevision!
       if (input.idempotencyKey) {
-        const existingJobRow = this.db
-          .prepare(
-            `SELECT ${this.getJobSelectColumns()}
-             FROM jobs
-             WHERE workspace_id = ?
-               AND project_id = ?
-               AND actor_id = ?
-               AND operation_name = ?
-               AND idempotency_key = ?`,
-          )
-          .get(
-            this.workspaceId,
-            projectId,
-            actorId,
-            input.operationId,
-            input.idempotencyKey,
-          ) as RawJobRow | undefined
+        const existingJobRow = (
+          this.schemaUserVersion >= 12
+            ? this.db
+                .prepare(
+                  `SELECT ${this.getJobSelectColumns()}
+                   FROM jobs
+                   WHERE workspace_id = ?
+                     AND scope_key = ?
+                     AND actor_id = ?
+                     AND operation_name = ?
+                     AND idempotency_key = ?`,
+                )
+                .get(
+                  this.workspaceId,
+                  scopeKey,
+                  actorId,
+                  input.operationId,
+                  input.idempotencyKey,
+                )
+            : this.db
+                .prepare(
+                  `SELECT ${this.getJobSelectColumns()}
+                   FROM jobs
+                   WHERE workspace_id = ?
+                     AND project_id = ?
+                     AND actor_id = ?
+                     AND operation_name = ?
+                     AND idempotency_key = ?`,
+                )
+                .get(
+                  this.workspaceId,
+                  projectId!,
+                  actorId,
+                  input.operationId,
+                  input.idempotencyKey,
+                )
+        ) as RawJobRow | undefined
 
         if (existingJobRow) {
           if (
@@ -5434,7 +5513,8 @@ export class WorkspaceStore {
           }
 
           const existingReceipt = this.findOperationReceiptRow({
-            projectId,
+            scopeKey,
+            projectId: projectId ?? undefined,
             actorId,
             operationName: input.operationId,
             idempotencyKey: input.idempotencyKey,
@@ -5458,18 +5538,20 @@ export class WorkspaceStore {
         }
       }
 
-      const projectRow = this.db
-        .prepare("SELECT project_id FROM projects WHERE project_id = ?")
-        .get(projectId) as { project_id: string } | undefined
-      if (!projectRow) {
-        throw new CoreStoreError(
-          "RESOURCE_NOT_FOUND",
-          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
-          {
-            details: { workspaceId: this.workspaceId, projectId },
-            suggestions: ["Create the project before submitting jobs into it."],
-          },
-        )
+      if (projectId !== null) {
+        const projectRow = this.db
+          .prepare("SELECT project_id FROM projects WHERE project_id = ?")
+          .get(projectId) as { project_id: string } | undefined
+        if (!projectRow) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+            {
+              details: { workspaceId: this.workspaceId, projectId },
+              suggestions: ["Create the project before submitting jobs into it."],
+            },
+          )
+        }
       }
 
       // D03 step 3: validate new-request revision preconditions ONLY for genuinely new submissions
@@ -5537,6 +5619,34 @@ export class WorkspaceStore {
         this.db
           .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
           .run(activeJobId)
+      } else if (this.schemaUserVersion >= 12) {
+        this.db
+          .prepare(
+            `INSERT INTO jobs (
+              job_id, workspace_id, scope_key, project_id, operation_name, status,
+              staging_op_id, pinned_assets_json, input_json, created_at, updated_at,
+              actor_id, operation_version, idempotency_key, input_hash, progress_json,
+              operation_id, receipt_json, completed_at
+            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          )
+          .run(
+            activeJobId,
+            this.workspaceId,
+            scopeKey,
+            projectId,
+            input.operationId,
+            stagingOpId,
+            JSON.stringify(pinnedAssetIds),
+            input.input ? JSON.stringify(input.input) : null,
+            now,
+            now,
+            actorId,
+            input.operationVersion,
+            input.idempotencyKey ?? null,
+            input.inputHash ?? null,
+            JSON.stringify(initialProgress),
+            stagingOpId,
+          )
       } else {
         this.db
           .prepare(
@@ -5550,7 +5660,7 @@ export class WorkspaceStore {
           .run(
             activeJobId,
             this.workspaceId,
-            projectId,
+            projectId!,
             input.operationId,
             stagingOpId,
             JSON.stringify(pinnedAssetIds),
@@ -6257,6 +6367,12 @@ export class WorkspaceStore {
         input.assertPublishAuthorized?.()
 
         const projectId = jobRow.project_id
+        if (!projectId) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            `Staged artifact job "${input.jobId}" is missing a required projectId.`,
+          )
+        }
         const operationId =
           jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
         const operationName = jobRow.operation_name
@@ -6919,6 +7035,12 @@ export class WorkspaceStore {
         input.assertPublishAuthorized?.()
 
         const projectId = jobRow.project_id
+        if (!projectId) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            `Staged multi-artifact job "${input.jobId}" is missing a required projectId.`,
+          )
+        }
         const operationId =
           jobRow.operation_id ||
           `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
@@ -7597,7 +7719,7 @@ export class WorkspaceStore {
 
         this.insertOperationRowInTx({
           operationId,
-          scopeKey: jobRow.project_id,
+          scopeKey: jobRow.project_id ?? WORKSPACE_SCOPE_SENTINEL,
           projectId: jobRow.project_id,
           actorId,
           operationName,
@@ -7884,11 +8006,18 @@ export class WorkspaceStore {
           )
         }
 
+        const projectId = jobRow.project_id
+        if (!projectId) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            `Staged export job "${input.jobId}" is missing a required projectId.`,
+          )
+        }
         const fileEntries = verifiedFiles.map((v) => v.fileEntry)
         const exportRecord = ExportBundleRecordSchema.parse({
           schemaVersion: SCHEMA_VERSION,
           workspaceId: this.workspaceId,
-          projectId: jobRow.project_id,
+          projectId,
           exportId: safeExportId,
           format: input.format,
           actorId: jobRow.actor_id || input.actorId,
@@ -7994,8 +8123,8 @@ export class WorkspaceStore {
 
         this.insertOperationRowInTx({
           operationId,
-          scopeKey: jobRow.project_id,
-          projectId: jobRow.project_id,
+          scopeKey: projectId,
+          projectId,
           actorId,
           operationName,
           operationVersion,
@@ -9846,10 +9975,17 @@ export class WorkspaceStore {
           )
         }
 
+        const projectId = jobRow.project_id
+        if (!projectId) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            `Staged project export job "${input.jobId}" is missing a required projectId.`,
+          )
+        }
         const exportRecord = ProjectExportBundleRecordSchema.parse({
           schemaVersion: SCHEMA_VERSION,
           workspaceId: this.workspaceId,
-          projectId: jobRow.project_id,
+          projectId,
           exportId: safeExportId,
           exportSnapshotId: input.exportSnapshotId,
           format: PROJECT_PACKAGE_FORMAT_ID,
@@ -9959,8 +10095,8 @@ export class WorkspaceStore {
 
         this.insertOperationRowInTx({
           operationId,
-          scopeKey: jobRow.project_id,
-          projectId: jobRow.project_id,
+          scopeKey: projectId,
+          projectId,
           actorId,
           operationName,
           operationVersion,
@@ -10095,25 +10231,48 @@ export class WorkspaceStore {
 
     this.db.exec("BEGIN IMMEDIATE;")
     try {
-      this.db
-        .prepare(
-          `INSERT INTO jobs (
-            job_id, workspace_id, project_id, operation_name, status,
-            staging_op_id, pinned_assets_json, input_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          jobId,
-          this.workspaceId,
-          projectId,
-          input.operationName,
-          status,
-          stagingOpId,
-          JSON.stringify(pinnedAssetIds),
-          input.input ? JSON.stringify(input.input) : null,
-          now,
-          now,
-        )
+      if (this.schemaUserVersion >= 12) {
+        this.db
+          .prepare(
+            `INSERT INTO jobs (
+              job_id, workspace_id, scope_key, project_id, operation_name, status,
+              staging_op_id, pinned_assets_json, input_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            jobId,
+            this.workspaceId,
+            projectId,
+            projectId,
+            input.operationName,
+            status,
+            stagingOpId,
+            JSON.stringify(pinnedAssetIds),
+            input.input ? JSON.stringify(input.input) : null,
+            now,
+            now,
+          )
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO jobs (
+              job_id, workspace_id, project_id, operation_name, status,
+              staging_op_id, pinned_assets_json, input_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            jobId,
+            this.workspaceId,
+            projectId,
+            input.operationName,
+            status,
+            stagingOpId,
+            JSON.stringify(pinnedAssetIds),
+            input.input ? JSON.stringify(input.input) : null,
+            now,
+            now,
+          )
+      }
 
       const pinStmt = this.db.prepare(
         "INSERT OR IGNORE INTO job_asset_pins (job_id, asset_id) VALUES (?, ?)",
@@ -25581,5 +25740,360 @@ export class WorkspaceStore {
     >
 
     return rows.map((row) => this.hydrateWorkspaceResumeRecordRow(row))
+  }
+
+  // --- Workspace AI Model Configuration (Migration v12, Zero Local Path Columns) ---
+
+  private defaultAiModelConfig(configKey: string): AiModelConfig {
+    return AiModelConfigSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: this.workspaceId,
+      configKey,
+      defaultModelId: "liver_vessels",
+      backend: "totalsegmentator",
+      device: "auto",
+      gpuConcurrencyLimit: 1,
+      autoReconstruct3d: false,
+      modelEndpoint: "",
+      modelPresets: {},
+      backendLabels: {},
+      updatedBy: null,
+      updatedAt: this.nowFn(),
+    })
+  }
+
+  private hydrateAiModelConfigRow(row: RawAiModelConfigRow): AiModelConfig {
+    const rawPresets = (() => {
+      try {
+        const parsed = JSON.parse(row.model_presets_json) as unknown
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {}
+      } catch {
+        return {}
+      }
+    })()
+    const cleanPresets: Record<string, AiModelPreset> = {}
+    for (const [mid, val] of Object.entries(rawPresets)) {
+      const parsed = AiModelPresetSchema.safeParse(val)
+      if (parsed.success) {
+        cleanPresets[mid] = parsed.data
+      }
+    }
+
+    const rawLabels = (() => {
+      try {
+        const parsed = JSON.parse(row.backend_labels_json) as unknown
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {}
+      } catch {
+        return {}
+      }
+    })()
+    const cleanLabels: Record<string, string> = {}
+    for (const [bid, val] of Object.entries(rawLabels)) {
+      if (typeof val === "string") {
+        const parsed = SafePublicTextSchema.max(80).safeParse(val)
+        if (parsed.success) {
+          cleanLabels[bid] = parsed.data
+        }
+      }
+    }
+
+    const safeEndpoint = SafeAiModelEndpointSchema.safeParse(row.model_endpoint)
+      .success
+      ? row.model_endpoint
+      : ""
+
+    const backendParsed = AiProviderBackendIdSchema.safeParse(row.backend)
+    const deviceParsed = AiComputeDeviceSchema.safeParse(row.device)
+    const clampedGpu = Math.max(
+      1,
+      Math.min(MAX_AI_GPU_CONCURRENCY, Math.trunc(row.gpu_concurrency_limit || 1)),
+    )
+
+    return AiModelConfigSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: row.workspace_id,
+      configKey: row.config_key,
+      defaultModelId: row.default_model_id,
+      backend: backendParsed.success ? backendParsed.data : "totalsegmentator",
+      device: deviceParsed.success ? deviceParsed.data : "auto",
+      gpuConcurrencyLimit: clampedGpu,
+      autoReconstruct3d: row.auto_reconstruct_3d === 1,
+      modelEndpoint: safeEndpoint,
+      modelPresets: cleanPresets,
+      backendLabels: cleanLabels,
+      updatedBy: row.updated_by,
+      updatedAt: row.updated_at,
+    })
+  }
+
+  getAiModelConfig(configKey: string = DEFAULT_AI_CONFIG_KEY): AiModelConfig {
+    this.assertOpen()
+    const safeKey = assertSafeSegment(configKey, "configKey")
+    if (this.schemaUserVersion < 12) {
+      return this.defaultAiModelConfig(safeKey)
+    }
+    const row = this.db
+      .prepare(
+        `SELECT workspace_id, config_key, default_model_id, backend, device,
+                gpu_concurrency_limit, auto_reconstruct_3d, model_endpoint,
+                model_presets_json, backend_labels_json, updated_by, updated_at
+         FROM ai_model_configs
+         WHERE workspace_id = ? AND config_key = ?`,
+      )
+      .get(this.workspaceId, safeKey) as RawAiModelConfigRow | undefined
+    if (!row) {
+      return this.defaultAiModelConfig(safeKey)
+    }
+    return this.hydrateAiModelConfigRow(row)
+  }
+
+  upsertAiModelConfig(input: UpsertAiModelConfigInput): AiModelConfig {
+    this.assertOpen()
+    if (this.schemaUserVersion < 12) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        "ai_model_configs requires workspace schema version >= 12.",
+      )
+    }
+    const safeKey = assertSafeSegment(
+      input.configKey ?? DEFAULT_AI_CONFIG_KEY,
+      "configKey",
+    )
+    const updatedBy =
+      input.updatedBy !== undefined && input.updatedBy !== null
+        ? assertSafeSegment(input.updatedBy, "updatedBy")
+        : null
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+    let committedConfig!: AiModelConfig
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const current = this.getAiModelConfig(safeKey)
+
+      const defaultModelId =
+        input.defaultModelId !== undefined
+          ? assertSafeSegment(input.defaultModelId, "defaultModelId")
+          : current.defaultModelId
+
+      const backendParsed =
+        input.backend !== undefined
+          ? AiProviderBackendIdSchema.safeParse(input.backend)
+          : { success: true as const, data: current.backend }
+      if (!backendParsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Unsupported AI provider backend.",
+          { details: { field: "backend" } },
+        )
+      }
+
+      const deviceParsed =
+        input.device !== undefined
+          ? AiComputeDeviceSchema.safeParse(input.device)
+          : { success: true as const, data: current.device }
+      if (!deviceParsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Unsupported AI compute device.",
+          { details: { field: "device" } },
+        )
+      }
+
+      const gpuConcurrencyLimit =
+        input.gpuConcurrencyLimit !== undefined
+          ? input.gpuConcurrencyLimit
+          : current.gpuConcurrencyLimit
+      if (
+        !Number.isInteger(gpuConcurrencyLimit) ||
+        gpuConcurrencyLimit < 1 ||
+        gpuConcurrencyLimit > MAX_AI_GPU_CONCURRENCY
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `gpuConcurrencyLimit must be an integer between 1 and ${MAX_AI_GPU_CONCURRENCY}.`,
+          { details: { field: "gpuConcurrencyLimit" } },
+        )
+      }
+
+      const autoReconstruct3d =
+        input.autoReconstruct3d !== undefined
+          ? Boolean(input.autoReconstruct3d)
+          : current.autoReconstruct3d
+
+      const rawEndpoint =
+        input.modelEndpoint !== undefined
+          ? input.modelEndpoint.trim()
+          : current.modelEndpoint
+      const endpointParsed = SafeAiModelEndpointSchema.safeParse(rawEndpoint)
+      if (!endpointParsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          endpointParsed.error.issues[0]?.message ??
+            "modelEndpoint must be empty or an http(s) URL without local filesystem paths.",
+          { details: { field: "modelEndpoint" } },
+        )
+      }
+
+      const nextPresets: Record<string, AiModelPreset> = { ...current.modelPresets }
+      if (input.modelPresets !== undefined) {
+        for (const [rawMid, rawPatch] of Object.entries(input.modelPresets)) {
+          const mid = assertSafeSegment(rawMid, "modelPresets key")
+          if (rawPatch === null) {
+            delete nextPresets[mid]
+            continue
+          }
+          const patchParsed = AiModelPresetPatchSchema.safeParse(rawPatch)
+          if (!patchParsed.success) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              patchParsed.error.issues[0]?.message ??
+                `Invalid model preset for "${mid}".`,
+              { details: { field: `modelPresets.${mid}` } },
+            )
+          }
+          const merged: AiModelPreset = { ...(nextPresets[mid] ?? {}) }
+          if ("displayName" in patchParsed.data) {
+            const val = patchParsed.data.displayName?.trim() ?? ""
+            if (val) {
+              const safeName = SafePublicTextSchema.max(80).safeParse(val)
+              if (!safeName.success) {
+                throw new CoreStoreError(
+                  "INVALID_ARGUMENT",
+                  safeName.error.issues[0]?.message ??
+                    "Model displayName must not leak local filesystem paths.",
+                  { details: { field: `modelPresets.${mid}.displayName` } },
+                )
+              }
+              merged.displayName = safeName.data
+            } else {
+              delete merged.displayName
+            }
+          }
+          if (typeof patchParsed.data.enabled === "boolean") {
+            merged.enabled = patchParsed.data.enabled
+          }
+          if ("note" in patchParsed.data) {
+            const val = patchParsed.data.note?.trim() ?? ""
+            if (val) {
+              const safeNote = SafePublicTextSchema.max(200).safeParse(val)
+              if (!safeNote.success) {
+                throw new CoreStoreError(
+                  "INVALID_ARGUMENT",
+                  safeNote.error.issues[0]?.message ??
+                    "Model note must not leak local filesystem paths.",
+                  { details: { field: `modelPresets.${mid}.note` } },
+                )
+              }
+              merged.note = safeNote.data
+            } else {
+              delete merged.note
+            }
+          }
+          nextPresets[mid] = merged
+        }
+      }
+
+      const nextBackendLabels: Record<string, string> = {
+        ...current.backendLabels,
+      }
+      if (input.backendLabels !== undefined) {
+        for (const [rawBid, rawLabel] of Object.entries(input.backendLabels)) {
+          const bid = assertSafeSegment(rawBid, "backendLabels key")
+          if (rawLabel === null || rawLabel.trim().length === 0) {
+            delete nextBackendLabels[bid]
+            continue
+          }
+          const trimmed = rawLabel.trim()
+          const safeLabel = SafePublicTextSchema.max(80).safeParse(trimmed)
+          if (!safeLabel.success) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              safeLabel.error.issues[0]?.message ??
+                "Backend label must not leak local filesystem paths.",
+              { details: { field: `backendLabels.${bid}` } },
+            )
+          }
+          nextBackendLabels[bid] = safeLabel.data
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO ai_model_configs (
+            workspace_id, config_key, default_model_id, backend, device,
+            gpu_concurrency_limit, auto_reconstruct_3d, model_endpoint,
+            model_presets_json, backend_labels_json, updated_by, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(workspace_id, config_key) DO UPDATE SET
+            default_model_id = excluded.default_model_id,
+            backend = excluded.backend,
+            device = excluded.device,
+            gpu_concurrency_limit = excluded.gpu_concurrency_limit,
+            auto_reconstruct_3d = excluded.auto_reconstruct_3d,
+            model_endpoint = excluded.model_endpoint,
+            model_presets_json = excluded.model_presets_json,
+            backend_labels_json = excluded.backend_labels_json,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          this.workspaceId,
+          safeKey,
+          defaultModelId,
+          backendParsed.data,
+          deviceParsed.data,
+          gpuConcurrencyLimit,
+          autoReconstruct3d ? 1 : 0,
+          endpointParsed.data,
+          JSON.stringify(nextPresets),
+          JSON.stringify(nextBackendLabels),
+          updatedBy,
+          now,
+        )
+
+      emittedEvent = this.insertEventRowInTx({
+        projectId: null,
+        eventType: "ai.modelConfig.updated",
+        operationId: "ai.configureModels",
+        actorId: updatedBy ?? "system",
+        payload: {
+          configKey: safeKey,
+          defaultModelId,
+          backend: backendParsed.data,
+          device: deviceParsed.data,
+          gpuConcurrencyLimit,
+          autoReconstruct3d,
+        },
+        createdAt: now,
+      })
+
+      committedConfig = this.getAiModelConfig(safeKey)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist workspace AI model configuration.",
+        { cause: err, details: { configKey: safeKey } },
+      )
+    }
+
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+
+    return committedConfig
   }
 }

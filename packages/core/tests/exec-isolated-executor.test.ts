@@ -264,8 +264,8 @@ describe("MS-65 IsolatedPythonResearchExecutorAdapter (real Python subprocesses)
     const adapter = new IsolatedPythonResearchExecutorAdapter()
     const { store, registry, human } = createHarness(adapter)
 
-    expect(store.verifyWorkspace().schemaUserVersion).toBe(11)
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(11)
+    expect(store.verifyWorkspace().schemaUserVersion).toBe(12)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(12)
 
     const availRes = await registry.execute({
       operationId: "exec.getAvailability",

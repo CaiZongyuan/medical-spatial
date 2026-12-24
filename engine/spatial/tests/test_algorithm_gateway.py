@@ -496,3 +496,126 @@ def test_apply_mask_accepts_valid_packed_lsb_starting_with_2321_or_4d5a(
     assert res["delta"]["afterVoxelCount"] == expected_voxels
     assert res["delta"]["outOfRoiChangedVoxelCount"] == 0
 
+
+def test_apply_mask_set_multi_segment_overlaps_and_legal_empty_predictions(
+    tmp_path: pathlib.Path,
+) -> None:
+    fx = _write_volume_and_mask(tmp_path)
+    upload_dir = tmp_path / "uploads"
+    out_dir = tmp_path / "out"
+    upload_dir.mkdir()
+    out_dir.mkdir()
+
+    # Grid dimsXYZ=[8, 6, 4] -> 192 voxels total
+    nx, ny, nz = fx["grid"]["dimensionsXYZ"]
+    total = nx * ny * nz
+    mask_a = bytearray(total)
+    mask_b = bytearray(total)
+    for i in range(0, 12):
+        mask_a[i] = 1
+    for i in range(6, 18):
+        mask_b[i] = 1
+
+    path_a = upload_dir / "seg_a.u8.bin"
+    path_b = upload_dir / "seg_b.u8.bin"
+    path_a.write_bytes(bytes(mask_a))
+    path_b.write_bytes(bytes(mask_b))
+
+    resp, should_exit = handle_message(
+        {
+            "schemaVersion": 1,
+            "id": "alg-mask-set-1",
+            "type": "operation",
+            "operation": "algorithm.applyMaskSet",
+            "payload": {
+                "resultType": "derived-segmentation-set",
+                "targetGrid": fx["grid"],
+                "authorizedRoiIjk": None,
+                "segments": [
+                    {
+                        "targetSegmentId": "pred-liver",
+                        "targetSegmentNumber": 1,
+                        "targetSegmentLabel": "AI Liver",
+                        "empty": False,
+                        "stagedUploadFilePath": str(path_a),
+                        "uploadFileName": "seg_a.u8.bin",
+                        "expectedUploadSha256": hashlib.sha256(mask_a).hexdigest(),
+                        "expectedUploadByteLength": len(mask_a),
+                        "maskFormat": "raw-u8",
+                        "maskDtype": "uint8",
+                        "dimensionsXYZ": [nx, ny, nz],
+                        "offsetIjk": [0, 0, 0],
+                    },
+                    {
+                        "targetSegmentId": "pred-vessels",
+                        "targetSegmentNumber": 2,
+                        "targetSegmentLabel": "AI Vessels",
+                        "empty": False,
+                        "stagedUploadFilePath": str(path_b),
+                        "uploadFileName": "seg_b.u8.bin",
+                        "expectedUploadSha256": hashlib.sha256(mask_b).hexdigest(),
+                        "expectedUploadByteLength": len(mask_b),
+                        "maskFormat": "raw-u8",
+                        "maskDtype": "uint8",
+                        "dimensionsXYZ": [nx, ny, nz],
+                        "offsetIjk": [0, 0, 0],
+                    },
+                    {
+                        "targetSegmentId": "pred-tumor",
+                        "targetSegmentNumber": 3,
+                        "targetSegmentLabel": "AI Tumor",
+                        "empty": True,
+                    },
+                ],
+                "outputDir": str(out_dir),
+                "allowedInputRoot": str(tmp_path),
+                "allowedUploadRoot": str(upload_dir),
+                "allowedOutputRoot": str(out_dir),
+            },
+        }
+    )
+    assert should_exit is False
+    assert resp["ok"] is True
+    res = resp["result"]
+    assert res["predictionStatus"] == "partial-empty"
+    assert len(res["stagedSegments"]) == 3
+    assert res["stagedSegments"][2]["voxelCount"] == 0
+    assert res["stagedSegments"][2]["stagedCheckpointFileName"] is None
+    assert len(res["overlapSummary"]) == 1
+    assert res["overlapSummary"][0]["overlapVoxelCount"] == 6
+    assert res["overlapSummary"][0]["relation"] == "partial_overlap"
+
+    # All-empty prediction (legal case0007 0-lesion result)
+    out_empty = tmp_path / "out-empty"
+    out_empty.mkdir()
+    resp_empty, _ = handle_message(
+        {
+            "schemaVersion": 1,
+            "id": "alg-mask-set-empty",
+            "type": "operation",
+            "operation": "algorithm.applyMaskSet",
+            "payload": {
+                "resultType": "derived-segmentation-set",
+                "targetGrid": fx["grid"],
+                "authorizedRoiIjk": None,
+                "segments": [
+                    {
+                        "targetSegmentId": "pred-lesion",
+                        "targetSegmentNumber": 1,
+                        "targetSegmentLabel": "AI Lesion",
+                        "empty": True,
+                    }
+                ],
+                "outputDir": str(out_empty),
+                "allowedInputRoot": str(tmp_path),
+                "allowedUploadRoot": str(upload_dir),
+                "allowedOutputRoot": str(out_empty),
+            },
+        }
+    )
+    assert resp_empty["ok"] is True
+    assert resp_empty["result"]["predictionStatus"] == "empty"
+    assert resp_empty["result"]["overlapSummary"] == []
+    assert list(out_empty.iterdir()) == []
+
+

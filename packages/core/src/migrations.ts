@@ -6,13 +6,14 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 11 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 12 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
   readonly version: number
   readonly name: string
   readonly sql: string
+  readonly requiresForeignKeysOff?: boolean
 }
 
 const V1_CORE_BASELINE_SQL = `
@@ -701,6 +702,71 @@ CREATE INDEX IF NOT EXISTS idx_workspace_resume_records_actor_recent
   ON workspace_resume_records(workspace_id, actor_id, updated_at DESC);
 `
 
+const V12_AI_MODEL_CONFIGS_SQL = `
+CREATE TABLE IF NOT EXISTS ai_model_configs (
+  workspace_id TEXT NOT NULL,
+  config_key TEXT NOT NULL DEFAULT 'default',
+  default_model_id TEXT NOT NULL,
+  backend TEXT NOT NULL,
+  device TEXT NOT NULL,
+  gpu_concurrency_limit INTEGER NOT NULL DEFAULT 1 CHECK (gpu_concurrency_limit >= 1 AND gpu_concurrency_limit <= 4),
+  auto_reconstruct_3d INTEGER NOT NULL DEFAULT 0 CHECK (auto_reconstruct_3d IN (0, 1)),
+  model_endpoint TEXT NOT NULL DEFAULT '',
+  model_presets_json TEXT NOT NULL DEFAULT '{}',
+  backend_labels_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, config_key)
+);
+
+CREATE TABLE jobs_v12 (
+  job_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(project_id),
+  operation_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'validating', 'cancelling', 'succeeded', 'failed', 'cancelled')),
+  staging_op_id TEXT,
+  pinned_assets_json TEXT NOT NULL DEFAULT '[]',
+  input_json TEXT,
+  result_json TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  actor_id TEXT NOT NULL DEFAULT 'system',
+  operation_version TEXT NOT NULL DEFAULT '1.0.0',
+  idempotency_key TEXT,
+  input_hash TEXT,
+  progress_json TEXT,
+  operation_id TEXT,
+  receipt_json TEXT,
+  completed_at TEXT
+);
+
+INSERT INTO jobs_v12 (
+  job_id, workspace_id, scope_key, project_id, operation_name, status,
+  staging_op_id, pinned_assets_json, input_json, result_json, error_json,
+  created_at, updated_at, actor_id, operation_version, idempotency_key,
+  input_hash, progress_json, operation_id, receipt_json, completed_at
+)
+SELECT
+  job_id, workspace_id, COALESCE(project_id, '__workspace__'), project_id, operation_name, status,
+  staging_op_id, pinned_assets_json, input_json, result_json, error_json,
+  created_at, updated_at, actor_id, operation_version, idempotency_key,
+  input_hash, progress_json, operation_id, receipt_json, completed_at
+FROM jobs;
+
+DROP TABLE jobs;
+ALTER TABLE jobs_v12 RENAME TO jobs;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency
+  ON jobs(workspace_id, scope_key, actor_id, operation_name, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_workspace_updated
+  ON jobs(workspace_id, updated_at DESC);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -756,6 +822,12 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 11,
     name: "v11_case_origins_and_resume_records",
     sql: V11_CASE_ORIGINS_AND_RESUME_RECORDS_SQL,
+  },
+  {
+    version: 12,
+    name: "v12_ai_model_configs",
+    sql: V12_AI_MODEL_CONFIGS_SQL,
+    requiresForeignKeysOff: true,
   },
 ]
 
@@ -932,14 +1004,34 @@ export function runForwardMigrations(
     if (migration.version > targetVersion) break
 
     const appliedAt = nowFn()
-    db.exec("BEGIN IMMEDIATE;")
+    if (migration.requiresForeignKeysOff) {
+      db.exec("PRAGMA foreign_keys = OFF;")
+    }
+    let committed = false
     try {
+      db.exec("BEGIN IMMEDIATE;")
       db.exec(migration.sql)
       db.prepare(
         "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
       ).run(migration.version, migration.name, appliedAt)
       db.exec(`PRAGMA user_version = ${migration.version};`)
+      if (migration.requiresForeignKeysOff) {
+        const fkViolations = db.prepare("PRAGMA foreign_key_check").all()
+        if (fkViolations.length > 0) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            `Foreign key integrity check failed before committing migration v${migration.version}.`,
+            {
+              details: {
+                migrationVersion: migration.version,
+                violationCount: fkViolations.length,
+              },
+            },
+          )
+        }
+      }
       db.exec("COMMIT;")
+      committed = true
       currentVersion = migration.version
       appliedNow.push({
         version: migration.version,
@@ -947,10 +1039,15 @@ export function runForwardMigrations(
         appliedAt,
       })
     } catch (err) {
-      try {
-        db.exec("ROLLBACK;")
-      } catch {
-        // ignore rollback error after failed statement
+      if (!committed) {
+        try {
+          db.exec("ROLLBACK;")
+        } catch {
+          // ignore rollback error after failed statement
+        }
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
       }
       throw new CoreStoreError(
         "INTERNAL_ERROR",
@@ -963,6 +1060,14 @@ export function runForwardMigrations(
           },
         },
       )
+    } finally {
+      if (migration.requiresForeignKeysOff) {
+        try {
+          db.exec("PRAGMA foreign_keys = ON;")
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 

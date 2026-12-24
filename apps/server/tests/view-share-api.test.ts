@@ -1040,6 +1040,6 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
 
     // Verify SQLite schema version stayed strictly at current version (zero schema bump for ephemeral view-share state!)
     const wsInspect = await adminClient.workspaceInspect()
-    expect(wsInspect.workspace.sqlite.schemaUserVersion).toBe(11)
+    expect(wsInspect.workspace.sqlite.schemaUserVersion).toBe(12)
   }, 60_000)
 })

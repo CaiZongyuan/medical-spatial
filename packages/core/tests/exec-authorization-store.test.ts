@@ -334,11 +334,11 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
     })
     openStores.push(v9)
 
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(11)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(12)
     const info = v9.getWorkspaceInfo()
-    expect(info.sqlite.schemaUserVersion).toBe(11)
+    expect(info.sqlite.schemaUserVersion).toBe(12)
     expect(info.appliedMigrations.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
     ])
     expect(info.appliedMigrations[8]?.name).toBe("v9_research_exec_auth")
     expect(info.appliedMigrations[9]?.name).toBe("v10_project_import_provenance")
@@ -353,7 +353,7 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
     expect(report.ok).toBe(true)
     expect(report.sqliteIntegrityOk).toBe(true)
     expect(report.foreignKeysOk).toBe(true)
-    expect(report.schemaUserVersion).toBe(11)
+    expect(report.schemaUserVersion).toBe(12)
   })
 
   it("cryptographically binds all card fields (AC1) and fails closed (403 EXEC_BINDING_MISMATCH) on ANY mutation (AC2)", async () => {
