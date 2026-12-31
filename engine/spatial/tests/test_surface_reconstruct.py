@@ -691,3 +691,64 @@ def test_real_crlm_ct_1005_liver_and_tumor_1_exact_slicer_5_12_4_parity(tmp_path
     assert smooth_t1["sourceMaskVolumeMm3"] == pytest.approx(46_591.579967, abs=1e-4)
     assert smooth_t1["stagedVtpFileName"] is None
     assert smooth_t1["stagedBinaryFileName"] == "surface.msbg"
+
+
+def test_preview_stride_downsampling_preserves_volume_and_lps_bounds(tmp_path: pathlib.Path) -> None:
+    """Large >8M-voxel preview masks stride-downsample cleanly while preserving exact volume & LPS bounds."""
+    nx, ny, nz = 220, 220, 180  # 8,712,000 voxels (> 8M threshold)
+    mask = np.zeros((nz, ny, nx), dtype=np.uint8)
+    # Place two spaced solid blocks spanning the full grid bbox so cropped volume exceeds 8M voxels
+    mask[10:40, 10:40, 10:40] = 1
+    mask[140:170, 180:210, 180:210] = 1
+    grid = _make_grid(
+        [nx, ny, nz],
+        [0.75, 0.0, 0.0, -100.0, 0.0, 0.75, 0.0, -80.0, 0.0, 0.0, 1.0, -200.0, 0.0, 0.0, 0.0, 1.0],
+    )
+    manifest, ckpt_path = _write_checkpoint(tmp_path, "large_preview", mask, grid, segment_number=1, segment_label="LargePreview")
+
+    out_dir = tmp_path / "out_large_preview"
+    lines, _ = _run_worker_jsonl(
+        [
+            {
+                "schemaVersion": 1,
+                "id": "large-prev",
+                "type": "operation",
+                "operation": "spatial.reconstruct",
+                "payload": {
+                    "schemaVersion": 1,
+                    "sourceSegmentation": {"id": "seg-large", "revision": 1},
+                    "grid": grid,
+                    "segmentationType": "BINARY",
+                    "segmentId": "seg-1-large",
+                    "segmentNumber": 1,
+                    "label": "LargePreview",
+                    "checkpointAssetId": "asset-large",
+                    "checkpointPayloadPath": str(ckpt_path),
+                    "checkpointManifest": manifest,
+                    "sourceLogicalMaskSha256": manifest["logicalMaskSha256"],
+                    "meshRole": "preview",
+                    "smoothingIterations": 6,
+                    "smoothingPassBand": 0.1,
+                    "decimationTargetReduction": 0.5,
+                    "includeVtp": False,
+                    "includeBrowserBinary": True,
+                    "outputDir": str(out_dir),
+                    "allowedRoot": str(tmp_path),
+                },
+            },
+            {"schemaVersion": 1, "id": "bye", "type": "shutdown"},
+        ]
+    )
+    by_id = {m["id"]: m["result"] for m in lines if "ok" in m and m["ok"] is True and m["id"] != "bye"}
+    res = by_id["large-prev"]
+    expected_voxels = 2 * 30 * 30 * 30
+    assert res["sourceMaskVoxelCount"] == expected_voxels
+    assert res["sourceMaskVolumeMm3"] == pytest.approx(expected_voxels * 0.75 * 0.75 * 1.0, abs=1e-4)
+    assert res["degenerateTriangleCount"] == 0
+    assert res["triangleCount"] > 0
+    assert res["stagedBinaryFileName"] == "surface.msbg"
+    # Verify patient LPS bounds remain aligned within one coarse preview stride (~2 mm)
+    assert abs(res["boundsLPS"][0] - (-100.0 + 10 * 0.75)) <= 2.5
+    assert abs(res["boundsLPS"][1] - (-100.0 + 209 * 0.75)) <= 2.5
+    assert abs(res["boundsLPS"][4] - (-200.0 + 10 * 1.0)) <= 2.5
+    assert abs(res["boundsLPS"][5] - (-200.0 + 169 * 1.0)) <= 2.5

@@ -155,6 +155,73 @@ def _write_mask_entry(
     }
 
 
+def _upsample_coarse_bool(
+    coarse: np.ndarray,
+    *,
+    target_shape: tuple[int, int, int],
+    block: int,
+) -> np.ndarray:
+    up = np.repeat(np.repeat(np.repeat(coarse, block, axis=0), block, axis=1), block, axis=2)
+    out = np.zeros(target_shape, dtype=bool)
+    tz, ty, tx = target_shape
+    cz, cy, cx = min(tz, up.shape[0]), min(ty, up.shape[1]), min(tx, up.shape[2])
+    out[:cz, :cy, :cx] = up[:cz, :cy, :cx]
+    return out
+
+
+def _denoise_coarse_lung_and_nodules(ct_zyx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Fast pure-NumPy 3D clinical chest CT denoiser for heuristic-smoke lung & intra-lung foci."""
+    nz, ny, nx = ct_zyx.shape
+    block = 4
+    cz, cy, cx = nz // block, ny // block, nx // block
+    trimmed = ct_zyx[: cz * block, : cy * block, : cx * block]
+    coarse_ct = trimmed.reshape(cz, block, cy, block, cx, block).mean(axis=(1, 3, 5))
+
+    # Patient torso interior mask excludes outer air & CT table foam along both X and Y
+    tissue = coarse_ct > -300.0
+    left_ok = np.maximum.accumulate(tissue, axis=2)
+    right_ok = np.maximum.accumulate(tissue[:, :, ::-1], axis=2)[:, :, ::-1]
+    top_ok = np.maximum.accumulate(tissue, axis=1)
+    bot_ok = np.maximum.accumulate(tissue[:, ::-1, :], axis=1)[:, ::-1, :]
+    body = left_ok & right_ok & top_ok & bot_ok
+
+    # Erode 1 coarse voxel (~3 mm) from outer body contour so skin-air rim is excluded
+    body_pad = np.pad(body, 1, mode="constant", constant_values=False)
+    body_inner = (
+        body
+        & body_pad[1:-1, 1:-1, :-2]
+        & body_pad[1:-1, 1:-1, 2:]
+        & body_pad[1:-1, :-2, 1:-1]
+        & body_pad[1:-1, 2:, 1:-1]
+    )
+
+    lung_raw = body_inner & (coarse_ct >= -950.0) & (coarse_ct <= -380.0)
+    lp = np.pad(lung_raw.astype(np.uint8), 1, mode="constant", constant_values=0)
+    neigh6 = (
+        lp[1:-1, 1:-1, 1:-1]
+        + lp[:-2, 1:-1, 1:-1]
+        + lp[2:, 1:-1, 1:-1]
+        + lp[1:-1, :-2, 1:-1]
+        + lp[1:-1, 2:, 1:-1]
+        + lp[1:-1, 1:-1, :-2]
+        + lp[1:-1, 1:-1, 2:]
+    )
+    lung_coarse = neigh6 >= 4
+
+    # Intra-lung focal soft-tissue candidates: enclosed inside lung parenchyma (excludes chest-wall fat)
+    lp2 = np.pad(lung_coarse.astype(np.uint8), 1, mode="constant", constant_values=0)
+    lung_3x3x3 = np.zeros_like(lung_coarse, dtype=np.uint8)
+    for dz in range(3):
+        for dy in range(3):
+            for dx in range(3):
+                lung_3x3x3 += lp2[dz : dz + cz, dy : dy + cy, dx : dx + cx]
+    nodule_coarse = (~lung_coarse) & body_inner & (lung_3x3x3 >= 12) & (coarse_ct >= -250.0) & (coarse_ct <= 180.0)
+
+    lung_full = _upsample_coarse_bool(lung_coarse, target_shape=(nz, ny, nx), block=block)
+    nodule_full = _upsample_coarse_bool(nodule_coarse, target_shape=(nz, ny, nx), block=block)
+    return lung_full, nodule_full
+
+
 def _run_heuristic_smoke(
     ct_zyx: np.ndarray,
     *,
@@ -169,8 +236,23 @@ def _run_heuristic_smoke(
     vessels = (ct_zyx >= 181.0) & (ct_zyx <= 350.0)
     # Typical hypodense focal liver lesion window; volumes without voxels in [-20, 29.9] produce legal 0-voxel empty lesion mask!
     lesion = (ct_zyx >= -20.0) & (ct_zyx < 30.0)
-    lung = (ct_zyx >= -900.0) & (ct_zyx <= -400.0)
-    nodule = (ct_zyx >= -150.0) & (ct_zyx <= 10.0)
+    nx_dim, ny_dim, nz_dim = dims_xyz
+    is_clinical_scale = nx_dim >= 128 and ny_dim >= 128 and nz_dim >= 64
+    if model_id == "lung_nodules" and is_clinical_scale:
+        lung, nodule = _denoise_coarse_lung_and_nodules(ct_zyx)
+    else:
+        lung = (ct_zyx >= -900.0) & (ct_zyx <= -400.0)
+        nodule = (ct_zyx >= -150.0) & (ct_zyx <= 10.0)
+    if model_id == "total_fast" and is_clinical_scale:
+        nz, ny, nx = ct_zyx.shape
+        block = 4
+        cz, cy, cx = nz // block, ny // block, nx // block
+        coarse_ct = ct_zyx[: cz * block, : cy * block, : cx * block].reshape(
+            cz, block, cy, block, cx, block
+        ).mean(axis=(1, 3, 5))
+        liver = _upsample_coarse_bool((coarse_ct >= 35.0) & (coarse_ct <= 120.0), target_shape=(nz, ny, nx), block=block)
+        vessels = _upsample_coarse_bool((coarse_ct >= 180.0) & (coarse_ct <= 450.0), target_shape=(nz, ny, nx), block=block)
+        lesion = _upsample_coarse_bool((coarse_ct >= -20.0) & (coarse_ct < 35.0), target_shape=(nz, ny, nx), block=block)
 
     specs: list[tuple[str, int, str, np.ndarray]]
     if model_id == "liver_lesions":
