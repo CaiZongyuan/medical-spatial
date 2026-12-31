@@ -3,9 +3,9 @@
   "releaseName": "medical-spatial-core",
   "releaseVersion": "0.1.0",
   "auditSummary": {
-    "totalComponents": 126,
+    "totalComponents": 128,
     "firstPartyCount": 11,
-    "thirdPartyCount": 115,
+    "thirdPartyCount": 117,
     "unknownLicenseCount": 0,
     "unknownLicensePackages": [],
     "strongCopyleftCount": 0,
@@ -13,10 +13,9 @@
     "spdxCounts": {
       "(MIT AND Zlib)": 2,
       "(WTFPL OR MIT)": 1,
-      "Apache-2.0": 4,
+      "Apache-2.0": 6,
       "Apache-2.0 OR BSD-2-Clause": 1,
-      "BSD-3-Clause": 13,
-      "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0": 1,
+      "BSD-3-Clause": 14,
       "BSL-1.0": 1,
       "CC-BY-4.0": 1,
       "ISC": 20,
@@ -252,6 +251,24 @@
       "origin": "third-party",
       "scope": "core-browser-embed-node",
       "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@openartifactsai/harness-kit",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "origin": "third-party",
+      "scope": "core-server-node",
+      "spdxLicense": "Apache-2.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@openartifactsai/protocol",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/protocol@0.35.0",
+      "origin": "third-party",
+      "scope": "core-server-node",
+      "spdxLicense": "Apache-2.0",
       "lockfile": "pnpm-lock.yaml"
     },
     {
@@ -1079,7 +1096,7 @@
       "purl": "pkg:pypi/numpy@2.5.5",
       "origin": "third-party",
       "scope": "core-python-sdk-numpy,core-python-worker",
-      "spdxLicense": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+      "spdxLicense": "BSD-3-Clause",
       "lockfile": "packages/sdk-python/uv.lock"
     },
     {

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -33,7 +33,11 @@ import {
   CoreStoreError,
   type OperationRegistry,
   type WorkspaceStore,
+  DEFAULT_UPLOAD_MAX_BYTES,
+  DEFAULT_UPLOAD_MAX_FILE_BYTES,
+  DEFAULT_UPLOAD_MAX_FILES,
   createUploadSession,
+  removeUploadSessionDir,
   stageUploadFileFromStream,
 } from "@medical-spatial/core"
 import type { AuthManager } from "../auth.js"
@@ -295,6 +299,42 @@ async function waitForSubJob(params: {
   }
 }
 
+const AI_UPLOAD_MAX_FILE_CEILING_BYTES = 2 * 1024 * 1024 * 1024
+const AI_UPLOAD_MAX_TOTAL_CEILING_BYTES = 8 * 1024 * 1024 * 1024
+
+export function computeAiMaskUploadLimits(
+  segments: ReadonlyArray<{
+    readonly empty?: boolean
+    readonly voxelCount?: number
+    readonly maskFilePath?: string | null
+    readonly dimensionsXYZ: readonly [number, number, number]
+  }>,
+  resultMode: string,
+): { readonly maxFileBytes: number; readonly maxBytes: number; readonly maxFiles: number } {
+  let maxMaskBytes = 0
+  let totalMaskBytes = 0
+  for (const seg of segments) {
+    let bytes = 0
+    if (!seg.empty && seg.maskFilePath && existsSync(seg.maskFilePath)) {
+      bytes = statSync(seg.maskFilePath).size
+    } else if (resultMode === "local-mask-draft" || resultMode === "derived-segmentation") {
+      const [sx, sy, sz] = seg.dimensionsXYZ
+      bytes = Math.max(0, sx * sy * sz)
+    }
+    if (bytes > maxMaskBytes) maxMaskBytes = bytes
+    totalMaskBytes += bytes
+  }
+  const maxFileBytes = Math.min(
+    AI_UPLOAD_MAX_FILE_CEILING_BYTES,
+    Math.max(DEFAULT_UPLOAD_MAX_FILE_BYTES, maxMaskBytes),
+  )
+  const maxBytes = Math.min(
+    AI_UPLOAD_MAX_TOTAL_CEILING_BYTES,
+    Math.max(DEFAULT_UPLOAD_MAX_BYTES, totalMaskBytes, maxFileBytes),
+  )
+  const maxFiles = Math.max(DEFAULT_UPLOAD_MAX_FILES, segments.length + 4)
+  return { maxFileBytes, maxBytes, maxFiles }
+}
 export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
   readonly providerRegistry: AiModelProviderRegistry
   readonly gpuMutex = new GpuConcurrencyMutex()
@@ -547,6 +587,7 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
 
     const stagingDir = mkdtempSync(join(tmpdir(), "ms-ai-seg-run-"))
     let releaseGpuSlot: (() => void) | null = null
+    let internalUploadSessionId: string | null = null
 
     try {
       request.reportProgress({
@@ -618,10 +659,16 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
       })
 
       const registry = this.getOperationRegistry()
+      const uploadLimits = computeAiMaskUploadLimits(
+        providerResult.segments,
+        input.resultMode,
+      )
       const uploadSession = createUploadSession(store, {
         projectId,
         actorId: issued.principal.actorId,
+        limits: uploadLimits,
       })
+      internalUploadSessionId = uploadSession.uploadSessionId
 
       const stageMaskUpload = async (fileName: string, bytes: Uint8Array) => {
         const stream = new ReadableStream<Uint8Array>({
@@ -922,6 +969,9 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
     } finally {
       releaseGpuSlot?.()
       this.authManager.revokeToken(issued.token)
+      if (internalUploadSessionId) {
+        removeUploadSessionDir(store.paths.rootDir, internalUploadSessionId)
+      }
       try {
         rmSync(stagingDir, { recursive: true, force: true })
       } catch {

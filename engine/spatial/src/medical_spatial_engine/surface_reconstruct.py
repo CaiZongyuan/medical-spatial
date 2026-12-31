@@ -854,16 +854,56 @@ def run_spatial_reconstruct_operation(
             x0 == 0 or y0 == 0 or z0 == 0 or x1 == nx or y1 == ny or z1 == nz
         )
         pad = SPATIAL_RECONSTRUCT_BOUNDARY_PAD_VOXELS
-        padded = np.ascontiguousarray(
-            np.pad(cropped, pad_width=pad, mode="constant", constant_values=0),
-            dtype=np.uint8,
-        )
+        lx_crop = x1 - x0
+        ly_crop = y1 - y0
+        lz_crop = z1 - z0
+        crop_voxels = lx_crop * ly_crop * lz_crop
+        preview_stride = 1
+        if mesh_role == "preview" and crop_voxels > 8_000_000:
+            preview_stride = max(2, int(math.ceil((crop_voxels / 2_500_000.0) ** (1.0 / 3.0))))
+
+        if preview_stride > 1:
+            # Exact authoritative source_mask_volume_mm3 / ml were already computed from full-res `cropped`.
+            # Block-downsample only the preview marching-cubes grid while preserving exact patient LPS coordinates.
+            rz = (preview_stride - (lz_crop % preview_stride)) % preview_stride
+            ry = (preview_stride - (ly_crop % preview_stride)) % preview_stride
+            rx = (preview_stride - (lx_crop % preview_stride)) % preview_stride
+            aligned = (
+                np.pad(cropped, ((0, rz), (0, ry), (0, rx)), mode="constant", constant_values=0)
+                if (rz or ry or rx)
+                else cropped
+            )
+            cz = aligned.shape[0] // preview_stride
+            cy = aligned.shape[1] // preview_stride
+            cx = aligned.shape[2] // preview_stride
+            blocks = aligned.reshape(cz, preview_stride, cy, preview_stride, cx, preview_stride)
+            coarse_bool = blocks.mean(axis=(1, 3, 5)) >= 0.5
+            if not np.any(coarse_bool):
+                coarse_bool = blocks.max(axis=(1, 3, 5)) > 0
+            surface_grid = coarse_bool.astype(np.uint8)
+            padded = np.ascontiguousarray(
+                np.pad(surface_grid, pad_width=pad, mode="constant", constant_values=0),
+                dtype=np.uint8,
+            )
+            surface_offset_ijk = [
+                x0 - preview_stride * pad + (preview_stride - 1) * 0.5,
+                y0 - preview_stride * pad + (preview_stride - 1) * 0.5,
+                z0 - preview_stride * pad + (preview_stride - 1) * 0.5,
+            ]
+        else:
+            padded = np.ascontiguousarray(
+                np.pad(cropped, pad_width=pad, mode="constant", constant_values=0),
+                dtype=np.uint8,
+            )
+            surface_offset_ijk = [float(x0 - pad), float(y0 - pad), float(z0 - pad)]
+
         p_dz, p_dy, p_dx = padded.shape
         padded_offset = [x0 - pad, y0 - pad, z0 - pad]
         padded_origin_lps = origin_lps + linear_3x3 @ np.array(padded_offset, dtype=np.float64)
+        surface_origin_lps = origin_lps + linear_3x3 @ np.array(surface_offset_ijk, dtype=np.float64)
 
         padded_v2w = affine_4x4.copy()
-        padded_v2w[:3, 3] = padded_origin_lps
+        padded_v2w[:3, 3] = surface_origin_lps
 
         col_norms = [float(np.linalg.norm(linear_3x3[:, c])) for c in range(3)]
         direction_3x3 = np.column_stack(
@@ -871,9 +911,9 @@ def run_spatial_reconstruct_operation(
         )
         crop_geometry = {
             "croppedOffsetXYZ": [x0, y0, z0],
-            "croppedDimensionsXYZ": [x1 - x0, y1 - y0, z1 - z0],
+            "croppedDimensionsXYZ": [lx_crop, ly_crop, lz_crop],
             "paddedOffsetXYZ": padded_offset,
-            "paddedDimensionsXYZ": [p_dx, p_dy, p_dz],
+            "paddedDimensionsXYZ": [lx_crop + 2 * pad, ly_crop + 2 * pad, lz_crop + 2 * pad],
             "padBackgroundVoxels": pad,
             "paddedOriginLPS": _round_list([float(v) for v in padded_origin_lps], 6),
             "spacingMm": _round_list(col_norms, 8),
@@ -885,13 +925,13 @@ def run_spatial_reconstruct_operation(
         _progress(
             25,
             "extracting",
-            f"Running vtkFlyingEdges3D (iso=0.5, pad=1) on {p_dx}x{p_dy}x{p_dz} local volume.",
+            f"Running vtkFlyingEdges3D (iso=0.5, pad=1, stride={preview_stride}) on {p_dx}x{p_dy}x{p_dz} local volume.",
         )
 
         vtk_img = vtk.vtkImageData()
         vtk_img.SetDimensions(p_dx, p_dy, p_dz)
         vtk_img.SetOrigin(0.0, 0.0, 0.0)
-        vtk_img.SetSpacing(1.0, 1.0, 1.0)
+        vtk_img.SetSpacing(float(preview_stride), float(preview_stride), float(preview_stride))
         vtk_scalars = numpy_support.numpy_to_vtk(
             padded.ravel(order="C"),
             deep=True,
@@ -939,15 +979,28 @@ def run_spatial_reconstruct_operation(
             time.sleep(step_delay_ms / 1000.0)
         _check_cancelled("filtering")
 
-        cleaner = vtk.vtkCleanPolyData()
-        cleaner.SetInputData(world_poly)
-        cleaner.PointMergingOn()
-        cleaner.ToleranceIsAbsoluteOn()
-        cleaner.SetAbsoluteTolerance(1e-6)
-        cleaner.ConvertLinesToPointsOff()
-        cleaner.ConvertPolysToLinesOff()
-        cleaner.ConvertStripsToPolysOff()
-        cleaner.Update()
+        if hasattr(vtk, "vtkStaticCleanPolyData"):
+            cleaner = vtk.vtkStaticCleanPolyData()
+            cleaner.SetInputData(world_poly)
+            cleaner.ToleranceIsAbsoluteOn()
+            cleaner.SetAbsoluteTolerance(1e-6)
+            if hasattr(cleaner, "ConvertLinesToPointsOff"):
+                cleaner.ConvertLinesToPointsOff()
+            if hasattr(cleaner, "ConvertPolysToLinesOff"):
+                cleaner.ConvertPolysToLinesOff()
+            if hasattr(cleaner, "ConvertStripsToPolysOff"):
+                cleaner.ConvertStripsToPolysOff()
+            cleaner.Update()
+        else:
+            cleaner = vtk.vtkCleanPolyData()
+            cleaner.SetInputData(world_poly)
+            cleaner.PointMergingOn()
+            cleaner.ToleranceIsAbsoluteOn()
+            cleaner.SetAbsoluteTolerance(1e-6)
+            cleaner.ConvertLinesToPointsOff()
+            cleaner.ConvertPolysToLinesOff()
+            cleaner.ConvertStripsToPolysOff()
+            cleaner.Update()
 
         triangulator = vtk.vtkTriangleFilter()
         triangulator.SetInputConnection(cleaner.GetOutputPort())

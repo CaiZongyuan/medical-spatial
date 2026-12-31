@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:1acf34ea-c445-5fa3-85bc-b151732c87e4",
+  "serialNumber": "urn:uuid:45a3c2ea-39d7-5a37-b467-9a72a2d5c628",
   "version": 1,
   "metadata": {
     "component": {
@@ -55,7 +55,7 @@
       },
       {
         "name": "ms:lockSha256:pnpm-lock.yaml",
-        "value": "79f1ff3a4a7349c10f96013133809677fadc63f670d9e063f4450c32f518deec"
+        "value": "be72250760a04dd32b9a0f6d2fad73ae9d1102a47d4035cb4bab09226b97c51a"
       },
       {
         "name": "ms:lockSha256:packages/sdk-python/uv.lock",
@@ -454,7 +454,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "792eef35d3334520f61087c002d19a559ad733a143eac19ff1ed568ba8a1d5f2"
+          "content": "224c2d1bbc31d0316a03d744bd876b41a18b602c003c1c0d81d4a4a2ddcc5717"
         }
       ],
       "properties": [
@@ -489,7 +489,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "8058d375e300932abd53477d0feeab9ca3cbecdec5a64ed751d5eeb118d2a374"
+          "content": "db11907798aca8d13ea8ca7fa939e8b526baf69e1d50afa50e24c11bf17ecd42"
         }
       ],
       "properties": [
@@ -524,7 +524,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "3d458abeb952281f50ff57757f78ca6c71c3b4f30c2b55565cc4852fc2b8d9a9"
+          "content": "dab5b9b8a9dc43fc329dccaa6b1aaef959e1e5e6988ea09d1785b4a4a69124ac"
         }
       ],
       "properties": [
@@ -559,7 +559,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e4794709fff73fb190da7000c1c1a00539e4620cc06e517496e87aa8744c4230"
+          "content": "6269cf5ff86c162455193b9b5b7f47ed3397e95526be6b4b8bba4475e5efdc38"
         }
       ],
       "properties": [
@@ -594,7 +594,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "9fb5b6fbf065426c06378cf71753606e87ad7234d259021d5ccc9d06e4fc3fa4"
+          "content": "c8ca5be1de4a5563e35bead94c275fb3ded58f6658b02206c9314974b60b06b2"
         }
       ],
       "properties": [
@@ -629,7 +629,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4f655e6ec2bf2394862e2cc3a3ce23f328207fd5ec190bea8ee79605d124be42"
+          "content": "e7c8524fb71413702fee475fac90bd8c4a78d45a02a6876d259e252d839d17fc"
         }
       ],
       "properties": [
@@ -699,7 +699,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e8ee4ec507fb00d9b8df787cb9bae5189404ce6a594f186b09aaf8e256aacc75"
+          "content": "b56192770521e201be15e405dddb1a1746085da4df67ca83a672e846dbb7c5f0"
         }
       ],
       "properties": [
@@ -880,6 +880,74 @@
         {
           "name": "ms:scope",
           "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "type": "library",
+      "name": "@openartifactsai/harness-kit",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "718a4848502d303abe4dfe44a000e32b209f9bb289526a2af15fcff3808c8fd5815cda8f6633d33a9ebb1c882c7784f52cca444b112786a78785b4ad8f132177"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40openartifactsai/protocol@0.35.0",
+      "type": "library",
+      "name": "@openartifactsai/protocol",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/protocol@0.35.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "61b08121e49479a2b5259e65760995a113dd82a9167bbdc294e707c993ed43eca77ca8252fe2e16be195c865d7300948629dc38efd6fee7675f05f5157a640c6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
         },
         {
           "name": "ms:lockfile",
@@ -3924,7 +3992,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "3b71a97b92fe8a4ad6b0dd61e2d9b9c0513722b412efb8318dfe416b2b239222"
+          "content": "03b67f222d57a56081176e7800e1c9719a8b0c2fc9d3d48890fcd91a1aa6ccb5"
         }
       ],
       "properties": [
@@ -3963,7 +4031,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "cd5e18004365992d014153f857ebfb2add3a0a460cdefab99122565f07d49d4b"
+          "content": "bd9d54e65b5f421f8fb3113449f3139cb59670d3619ec0bf57a8c3df4c966f9a"
         }
       ],
       "properties": [
@@ -3994,7 +4062,9 @@
       "scope": "optional",
       "licenses": [
         {
-          "expression": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+          "license": {
+            "id": "BSD-3-Clause"
+          }
         }
       ],
       "hashes": [
@@ -4520,6 +4590,8 @@
         "pkg:npm/%40medical-spatial/contracts@0.1.0",
         "pkg:npm/%40medical-spatial/core@0.1.0",
         "pkg:npm/%40medical-spatial/spatial@0.1.0",
+        "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+        "pkg:npm/%40openartifactsai/protocol@0.35.0",
         "pkg:npm/hono@5.0.3"
       ]
     },
@@ -4565,6 +4637,16 @@
     },
     {
       "ref": "pkg:npm/%40oozcitak/util@10.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "dependsOn": [
+        "pkg:npm/%40openartifactsai/protocol@0.35.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40openartifactsai/protocol@0.35.0",
       "dependsOn": []
     },
     {

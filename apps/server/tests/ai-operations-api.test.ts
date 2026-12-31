@@ -13,11 +13,18 @@ import {
   SERVICE_PERMISSIONS,
   containsLocalFilesystemPath,
 } from "@medical-spatial/contracts"
-import { CoreStoreError } from "@medical-spatial/core"
+import {
+  CoreStoreError,
+  WorkspaceStore,
+  createUploadSession,
+  removeUploadSessionDir,
+  stageUploadFileFromStream,
+} from "@medical-spatial/core"
 import { MedicalSpatialApiError, createClient } from "@medical-spatial/sdk"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   AI_MODEL_CATALOG,
+  computeAiMaskUploadLimits,
   GpuConcurrencyMutex,
   HttpInferenceAiProviderAdapter,
   UvPythonAiProviderAdapter,
@@ -1120,4 +1127,67 @@ describe("Phase 2 / B5 Specialized Medical AI Platform Core Operations, Provider
     expect(oomSubprocRes.deviceUsed).toBe("cpu")
     expect(oomSubprocRes.predictionStatus).toBe("empty")
   }, 90_000)
+
+  it("scales internal AI upload limits above 64 MiB for thin-slice >256-slice CT masks and cleans up upload staging (#145)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ms-ai-large-mask-"))
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }))
+    const wsDir = join(tempDir, "ws")
+    mkdirSync(wsDir, { recursive: true })
+
+    const bytes385 = 512 * 512 * 385 // 100,925,440 bytes (~96.25 MiB > 64 MiB default)
+    const largeMaskPath = join(tempDir, "lung-385.u8.bin")
+    writeFileSync(largeMaskPath, Buffer.alloc(bytes385))
+
+    const singleLimits = computeAiMaskUploadLimits(
+      [{ empty: false, voxelCount: 1000, maskFilePath: largeMaskPath, dimensionsXYZ: [512, 512, 385] }],
+      "derived-segmentation-set",
+    )
+    expect(singleLimits.maxFileBytes).toBe(bytes385)
+    expect(singleLimits.maxBytes).toBeGreaterThanOrEqual(512 * 1024 * 1024)
+
+    const multiLimits = computeAiMaskUploadLimits(
+      Array.from({ length: 8 }, () => ({ empty: false, voxelCount: 1000, maskFilePath: largeMaskPath, dimensionsXYZ: [512, 512, 385] as const })),
+      "derived-segmentation-set",
+    )
+    expect(multiLimits.maxFileBytes).toBe(bytes385)
+    expect(multiLimits.maxBytes).toBe(bytes385 * 8)
+
+    // Verify staging a 68 MiB mask fails under default 64 MiB quota but succeeds with computed AI limits and cleans up cleanly
+    const mask68MiB = new Uint8Array(68 * 1024 * 1024)
+    const mask68Path = join(tempDir, "mask-68mib.u8.bin")
+    writeFileSync(mask68Path, mask68MiB)
+    const store = WorkspaceStore.open({ workspaceDir: wsDir })
+    try {
+      store.createProject({ projectId: "proj-large-mask", name: "Large Mask Test" })
+      const defaultSession = createUploadSession(store, { projectId: "proj-large-mask", actorId: "ai-test" })
+      await expect(
+        stageUploadFileFromStream(store, {
+          uploadSessionId: defaultSession.uploadSessionId,
+          fileName: "mask-68mib.u8.bin",
+          mediaType: "application/octet-stream",
+          stream: new ReadableStream({ start(c) { c.enqueue(mask68MiB); c.close() } }),
+          expectedContentLength: mask68MiB.byteLength,
+        }),
+      ).rejects.toThrow(/exceeds per-file limit/)
+      removeUploadSessionDir(store.paths.rootDir, defaultSession.uploadSessionId)
+
+      const aiLimits = computeAiMaskUploadLimits(
+        [{ empty: false, voxelCount: 100, maskFilePath: mask68Path, dimensionsXYZ: [512, 512, 272] }],
+        "derived-segmentation-set",
+      )
+      const aiSession = createUploadSession(store, { projectId: "proj-large-mask", actorId: "ai-test", limits: aiLimits })
+      const staged = await stageUploadFileFromStream(store, {
+        uploadSessionId: aiSession.uploadSessionId,
+        fileName: "mask-68mib.u8.bin",
+        mediaType: "application/octet-stream",
+        stream: new ReadableStream({ start(c) { c.enqueue(mask68MiB); c.close() } }),
+        expectedContentLength: mask68MiB.byteLength,
+      })
+      expect(staged.file.byteLength).toBe(mask68MiB.byteLength)
+      removeUploadSessionDir(store.paths.rootDir, aiSession.uploadSessionId)
+      expect(existsSync(join(store.paths.rootDir, "staging", "uploads", aiSession.uploadSessionId))).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
 })
