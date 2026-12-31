@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:a796c505-b339-5dc0-a6b2-3c58a443d9c8",
+  "serialNumber": "urn:uuid:642b9afd-5e4f-501d-b3ab-99e9b3d4ba2b",
   "version": 1,
   "metadata": {
     "component": {
@@ -67,11 +67,11 @@
       },
       {
         "name": "ms:coreSbomSha256",
-        "value": "f9cea6c3b7dcab0e22ccb13bd37b411352b3a701338d3d035c8e28ecd65c5065"
+        "value": "87ee22c84a60f614630241b48cb6e73d661d1c6275257176ff4216ac25b23c4e"
       },
       {
         "name": "ms:lockSha256:pnpm-lock.yaml",
-        "value": "79f1ff3a4a7349c10f96013133809677fadc63f670d9e063f4450c32f518deec"
+        "value": "be72250760a04dd32b9a0f6d2fad73ae9d1102a47d4035cb4bab09226b97c51a"
       }
     ]
   },
@@ -1779,7 +1779,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "a984ac9ee0775c9a6f31366873f2fa518e6cf422789b9ec2914b4a51b9d4cc2e"
+          "content": "9bd8191945fd6d9503fb4a3cc186e82d1bb170548b8a265a69d9dcda0ce01b77"
         }
       ],
       "properties": [
@@ -1979,6 +1979,74 @@
         {
           "alg": "SHA-512",
           "content": "8405f4a53ffbdf5f7434ba813cf592741546b5b63a54e85660adeaa87aad5d0d602bb912db2cf8fa2bec374ee1a49e88dda78cb4a3fa27a9e9b0428e033b932c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "type": "library",
+      "name": "@openartifactsai/harness-kit",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "718a4848502d303abe4dfe44a000e32b209f9bb289526a2af15fcff3808c8fd5815cda8f6633d33a9ebb1c882c7784f52cca444b112786a78785b4ad8f132177"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40openartifactsai/protocol@0.35.0",
+      "type": "library",
+      "name": "@openartifactsai/protocol",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/protocol@0.35.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "61b08121e49479a2b5259e65760995a113dd82a9167bbdc294e707c993ed43eca77ca8252fe2e16be195c865d7300948629dc38efd6fee7675f05f5157a640c6"
         }
       ],
       "properties": [
@@ -7459,6 +7527,7 @@
         "pkg:npm/%40medical-spatial/sdk@0.1.0",
         "pkg:npm/%40medical-spatial/spatial@0.1.0",
         "pkg:npm/%40medical-spatial/study-modules@0.1.0",
+        "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
         "pkg:npm/%40tailwindcss/vite@4.3.5",
         "pkg:npm/%40ui-sdk/core@0.1.0-beta.25",
         "pkg:npm/%40ui-sdk/react@0.1.0-beta.25",
@@ -7507,6 +7576,16 @@
     },
     {
       "ref": "pkg:npm/%40oozcitak/util@10.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "dependsOn": [
+        "pkg:npm/%40openartifactsai/protocol@0.35.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40openartifactsai/protocol@0.35.0",
       "dependsOn": []
     },
     {

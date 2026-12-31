@@ -4,10 +4,10 @@
   "releaseVersion": "0.1.0",
   "releaseProfile": "studio-web-v1",
   "auditSummary": {
-    "totalComponents": 209,
+    "totalComponents": 211,
     "firstPartyWebCount": 5,
     "firstPartyCoreRefCount": 5,
-    "thirdPartyCount": 199,
+    "thirdPartyCount": 201,
     "unknownLicenseCount": 0,
     "unknownLicensePackages": [],
     "strongCopyleftCount": 0,
@@ -15,7 +15,7 @@
     "spdxCounts": {
       "(MIT AND Zlib)": 2,
       "(WTFPL OR MIT)": 1,
-      "Apache-2.0": 6,
+      "Apache-2.0": 8,
       "BlueOak-1.0.0": 1,
       "BSD-3-Clause": 4,
       "BSL-1.0": 1,
@@ -550,6 +550,24 @@
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@openartifactsai/harness-kit",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/harness-kit@0.35.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "Apache-2.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@openartifactsai/protocol",
+      "version": "0.35.0",
+      "purl": "pkg:npm/%40openartifactsai/protocol@0.35.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "Apache-2.0",
       "lockfile": "pnpm-lock.yaml"
     },
     {
